@@ -21,8 +21,11 @@ async function api(method, route, body) {
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
       body: body && JSON.stringify(body),
       redirect: 'error',
+      // A hung request would otherwise leave the tree stuck on stale data with no error.
+      signal: AbortSignal.timeout(15000),
     });
   } catch (e) {
+    if (e?.name === 'TimeoutError') throw new Error('KnotDo API timed out');
     if (e?.cause?.message && /redirect/i.test(e.cause.message)) {
       throw new Error('Unexpected HTTP redirect from KnotDo API');
     }
