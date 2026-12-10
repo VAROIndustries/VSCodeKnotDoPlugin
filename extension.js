@@ -7,12 +7,14 @@ const prefix = () => cfg().get('titlePrefix');
 const base = () => cfg().get('apiUrl').replace(/\/+$/, '');
 
 let ctx, view, list, rows = [];
+let cachedPrefix = '', cachedShowCompleted = false, renderNow = Date.now();
 const changed = new vscode.EventEmitter();
 
-async function api(method, route, body) {
-  const key = await ctx.secrets.get('knotdo.apiKey');
+async function api(method, route, body, opts) {
+  const key = opts && 'key' in opts ? opts.key : await ctx.secrets.get('knotdo.apiKey');
   if (!key) throw new Error('No API key set');
-  const res = await fetch(`${base()}/api/v1${route}`, {
+  const apiBase = opts && 'base' in opts ? opts.base : base();
+  const res = await fetch(`${apiBase}/api/v1${route}`, {
     method,
     headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
     body: body && JSON.stringify(body),
@@ -37,21 +39,27 @@ function notVisible(what) {
 }
 
 async function refresh() {
+  const conf = cfg();
+  cachedPrefix = conf.get('titlePrefix');
+  cachedShowCompleted = conf.get('showCompleted');
   try {
-    const hasKey = !!(await ctx.secrets.get('knotdo.apiKey'));
+    const key = await ctx.secrets.get('knotdo.apiKey');
+    const hasKey = !!key;
     await setCtx('hasKey', hasKey);
-    const ref = cfg().get('list');
-    list = hasKey && ref ? T.findList((await api('GET', '/lists')).lists, ref) : undefined;
-    if (hasKey && ref && !list) notVisible(`the list "${cfg().get('listName') || ref}"`);
+    const ref = conf.get('list');
+    const reqOpts = { key, base: (conf.get('apiUrl') || '').replace(/\/+$/, '') };
+    list = hasKey && ref ? T.findList((await api('GET', '/lists', undefined, reqOpts)).lists, ref) : undefined;
+    if (hasKey && ref && !list) notVisible(`the list "${conf.get('listName') || ref}"`);
     await setCtx('linked', !!list);
     // Fetch per status: done tasks pile up and would crowd open ones out of the 500-row cap.
     // ponytail: done view shows an arbitrary 500 when a list has more; the API has no paging or sort.
-    const statuses = ['todo', 'in_progress', ...(cfg().get('showCompleted') ? ['done'] : [])];
-    rows = list ? (await Promise.all(statuses.map((s) => api('GET', `/tasks?listId=${encodeURIComponent(list.id)}&status=${s}&limit=500`)))).flatMap((r) => r.tasks) : [];
-    const mine = new Set(rows.filter((t) => T.hasPrefix(t, prefix())).map((t) => t.id));
+    const statuses = ['todo', 'in_progress', ...(cachedShowCompleted ? ['done'] : [])];
+    rows = list ? (await Promise.all(statuses.map((s) => api('GET', `/tasks?listId=${encodeURIComponent(list.id)}&status=${s}&limit=500`, undefined, reqOpts)))).flatMap((r) => r.tasks) : [];
+    const mine = new Set(rows.filter((t) => T.hasPrefix(t, cachedPrefix)).map((t) => t.id));
     rows = rows.filter((t) => mine.has(t.id) || mine.has(t.parentId)); // subtasks follow their parent
-    view.description = [list?.name, prefix()].filter(Boolean).join(' · ');
-    const n = T.openCount(rows), late = rows.filter((t) => T.isOverdue(t)).length;
+    view.description = [list?.name, cachedPrefix].filter(Boolean).join(' · ');
+    const now = Date.now();
+    const n = T.openCount(rows), late = rows.filter((t) => T.isOverdue(t, now)).length;
     view.badge = n ? { value: n, tooltip: `${n} open${late ? `, ${late} overdue` : ''}` } : undefined;
   } catch (e) {
     view.description = `⚠ ${e.message}`;
@@ -64,15 +72,20 @@ const mutate = (fn) => async (...a) => { try { await fn(...a); } catch (e) { fai
 
 const provider = {
   onDidChangeTreeData: changed.event,
-  getChildren: (node) => (node ? node.children : T.tree(rows, cfg().get('showCompleted'))),
+  getChildren(node) {
+    if (node) return node.children;
+    renderNow = Date.now();
+    return T.tree(rows, cachedShowCompleted);
+  },
   getTreeItem(t) {
-    const item = new vscode.TreeItem(T.stripPrefix(t.title, prefix()), t.children.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
+    const item = new vscode.TreeItem(T.stripPrefix(t.title, cachedPrefix), t.children.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
     item.id = t.id;
     item.contextValue = 'task';
-    item.description = T.describe(t);
+    const due = T.dueLabel(t.dueDate, renderNow);
+    item.description = T.describe(t, renderNow, due);
     item.checkboxState = t.status === 'done' ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
     const md = new vscode.MarkdownString(`**${t.title}**\n\n`);
-    md.appendText([t.priority !== 'none' && `Priority: ${t.priority}`, t.dueDate && `Due: ${t.dueDate.slice(0, 10)} (${T.dueLabel(t.dueDate)})`].filter(Boolean).join('\n'));
+    md.appendText([t.priority !== 'none' && `Priority: ${t.priority}`, t.dueDate && `Due: ${t.dueDate.slice(0, 10)} (${due})`].filter(Boolean).join('\n'));
     if (t.notes) md.appendText(`\n\n${t.notes}`);
     item.tooltip = md;
     const loc = codeLocation(t.notes);

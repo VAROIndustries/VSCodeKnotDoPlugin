@@ -11,8 +11,21 @@ function findList(lists, ref) {
 }
 
 // dueDate is stored at noon UTC, so its UTC date is the intended day; "now" must use the local day.
-const ymd = (d) => new Date(d).toISOString().slice(0, 10);
-const localYmd = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?$/;
+const ymd = (d) => (typeof d === 'string' && ISO_UTC_RE.test(d) ? d.slice(0, 10) : new Date(d).toISOString().slice(0, 10));
+let cachedNow, cachedTz, cachedLocalYmd, cachedLocalMidnight;
+const localYmd = (ms) => {
+  const tz = process.env.TZ;
+  if (ms !== cachedNow || tz !== cachedTz) {
+    const d = new Date(ms);
+    const y = d.getFullYear(), m = d.getMonth(), day = d.getDate();
+    cachedNow = ms;
+    cachedTz = tz;
+    cachedLocalYmd = `${y}-${String(m + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    cachedLocalMidnight = Date.UTC(y, m, day);
+  }
+  return cachedLocalYmd;
+};
 const addDays = (day, n) => ymd(Date.parse(`${day}T12:00:00Z`) + n * DAY);
 
 // "", "today", "tomorrow", "+3", "2026-10-20" -> YYYY-MM-DD | null (clear) | undefined (invalid).
@@ -29,36 +42,52 @@ function parseDue(input, now = Date.now()) {
 // KnotDo stores date-only due dates at noon UTC, so the UTC date part is the intended day.
 function dueLabel(dueDate, now = Date.now()) {
   if (!dueDate) return '';
-  const days = Math.round((Date.parse(ymd(dueDate)) - Date.parse(localYmd(now))) / DAY);
+  const due = ymd(dueDate);
+  localYmd(now);
+  const days = Math.round((Date.parse(due) - cachedLocalMidnight) / DAY);
   if (days === 0) return 'today';
   if (days === 1) return 'tomorrow';
   if (days === -1) return 'yesterday';
   if (days < 0) return `${-days}d overdue`;
   if (days < 7) return `in ${days}d`;
-  return ymd(dueDate);
+  return due;
 }
 
 const isOverdue = (t, now = Date.now()) => t.status !== 'done' && !!t.dueDate && ymd(t.dueDate) < localYmd(now);
 
 // Flat API rows -> sorted top-level tasks with .children. Open before done, pinned first, then KnotDo order.
 function tree(rows, showCompleted) {
-  const keep = rows.filter((t) => t.status !== 'archived' && (showCompleted || t.status !== 'done'));
-  const ids = new Set(keep.map((t) => t.id));
   const sort = (a, b) => (a.status === 'done') - (b.status === 'done') || (b.isPinned === true) - (a.isPinned === true) || (a.position ?? 0) - (b.position ?? 0);
-  const nodes = keep.map((t) => ({ ...t, children: [] }));
-  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const nodes = [];
+  const byId = new Map();
+  for (const t of rows) {
+    if (t.status === 'archived' || (!showCompleted && t.status === 'done')) continue;
+    const n = { ...t, children: [] };
+    nodes.push(n);
+    byId.set(n.id, n);
+  }
   const roots = [];
-  for (const n of nodes) (n.parentId && ids.has(n.parentId) ? byId.get(n.parentId).children : roots).push(n);
-  for (const n of nodes) n.children.sort(sort);
-  return roots.sort(sort);
+  for (const n of nodes) {
+    const parent = n.parentId && byId.get(n.parentId);
+    (parent ? parent.children : roots).push(n);
+  }
+  for (const n of nodes) if (n.children.length > 1) n.children.sort(sort);
+  return roots.length > 1 ? roots.sort(sort) : roots;
 }
 
-function describe(t, now = Date.now()) {
-  return [PRIORITY_TAG[t.priority] || '', t.status === 'in_progress' ? 'in progress' : '', dueLabel(t.dueDate, now)].filter(Boolean).join(' ');
+function describe(t, now = Date.now(), label = dueLabel(t.dueDate, now)) {
+  return [PRIORITY_TAG[t.priority] || '', t.status === 'in_progress' ? 'in progress' : '', label].filter(Boolean).join(' ');
 }
 
 // Optional per-workspace title prefix ("MyProject — ") narrows a shared list to this project.
-const startsWith = (title, prefix) => title.toLowerCase().startsWith(prefix.toLowerCase());
+let cachedPrefixRaw, cachedPrefixLower = '';
+function startsWith(title, prefix) {
+  if (prefix !== cachedPrefixRaw) {
+    cachedPrefixRaw = prefix;
+    cachedPrefixLower = prefix.toLowerCase();
+  }
+  return title.length >= prefix.length && title.slice(0, prefix.length).toLowerCase() === cachedPrefixLower;
+}
 const hasPrefix = (t, prefix) => !prefix || startsWith(t.title, prefix);
 const stripPrefix = (title, prefix) => (prefix && startsWith(title, prefix) ? title.slice(prefix.length) : title);
 const addPrefix = (title, prefix) => (prefix && !startsWith(title, prefix) ? prefix + title : title);

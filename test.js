@@ -75,4 +75,62 @@ assert.strictEqual(T.addPrefix('ship it', ''), 'ship it');
   assert.ok(!T.isOverdue({ status: 'todo', dueDate: '2026-10-17T12:00:00.000Z' }, eve));
 }
 
+// shared now calls and TZ cache invalidation
+{
+  const t1 = Date.parse('2026-10-18T01:00:00Z'); // 2026-10-17 in New York, 2026-10-18 in UTC
+  assert.strictEqual(T.dueLabel('2026-10-17T12:00:00.000Z', t1), 'today');
+  assert.strictEqual(T.dueLabel('2026-10-16T12:00:00.000Z', t1), 'yesterday');
+  assert.ok(T.isOverdue({ status: 'todo', dueDate: '2026-10-16T12:00:00.000Z' }, t1));
+  const prevTz = process.env.TZ;
+  try {
+    process.env.TZ = 'UTC';
+    assert.strictEqual(T.dueLabel('2026-10-17T12:00:00.000Z', t1), 'yesterday');
+    assert.ok(T.isOverdue({ status: 'todo', dueDate: '2026-10-17T12:00:00.000Z' }, t1));
+  } finally {
+    process.env.TZ = prevTz;
+  }
+}
+
+// non-UTC offset and numeric dueDate inputs fall back to Date parsing
+{
+  // 2026-10-17T23:00:00-05:00 is 2026-10-18T04:00:00Z (UTC date 2026-10-18 -> tomorrow relative to now=2026-10-17)
+  assert.strictEqual(T.dueLabel('2026-10-17T23:00:00-05:00', now), 'tomorrow');
+  assert.strictEqual(T.dueLabel(Date.parse('2026-10-17T12:00:00.000Z'), now), 'today');
+  assert.ok(!T.isOverdue({ status: 'todo', dueDate: '2026-10-17T23:00:00-05:00' }, now));
+}
+
+// describe accepts an optional precomputed due label without breaking 2-arg callers
+{
+  const task = { priority: 'high', status: 'todo', dueDate: '2026-10-17T12:00:00.000Z' };
+  assert.strictEqual(T.describe(task, now), 'high today');
+  assert.strictEqual(T.describe(task, now, 'today'), 'high today');
+  assert.strictEqual(T.describe(task, now, ''), 'high');
+}
+
+// tree handles leaf nodes, single child, and multiple unsorted children
+{
+  const treeRows = [
+    { id: 'leaf', title: 'leaf', status: 'todo', position: 100 },
+    { id: 'parent', title: 'parent', status: 'todo', position: 200 },
+    { id: 'c2', title: 'c2', status: 'todo', parentId: 'parent', position: 200 },
+    { id: 'c1', title: 'c1', status: 'todo', parentId: 'parent', position: 100 },
+    { id: 'c3', title: 'c3', status: 'done', parentId: 'parent', position: 50 },
+  ];
+  const res = T.tree(treeRows, true);
+  assert.deepStrictEqual(res.map((n) => n.id), ['leaf', 'parent']);
+  assert.deepStrictEqual(res[0].children, []);
+  assert.deepStrictEqual(res[1].children.map((n) => n.id), ['c1', 'c2', 'c3']);
+}
+
+// mixed-case prefixes, shorter titles, and prefix changes
+{
+  assert.ok(T.hasPrefix({ title: 'kNoTdO — Ship It' }, 'KnotDo — '));
+  assert.strictEqual(T.stripPrefix('kNoTdO — Ship It', 'KnotDo — '), 'Ship It');
+  assert.ok(!T.hasPrefix({ title: 'Kn' }, 'KnotDo — '));
+  assert.strictEqual(T.stripPrefix('Kn', 'KnotDo — '), 'Kn');
+  assert.ok(T.hasPrefix({ title: 'ALPHA: task' }, 'Alpha: '));
+  assert.strictEqual(T.addPrefix('alpha: task', 'Alpha: '), 'alpha: task');
+  assert.strictEqual(T.addPrefix('task', 'Alpha: '), 'Alpha: task');
+}
+
 console.log('ok');
