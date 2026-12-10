@@ -75,4 +75,302 @@ assert.strictEqual(T.addPrefix('ship it', ''), 'ship it');
   assert.ok(!T.isOverdue({ status: 'todo', dueDate: '2026-10-17T12:00:00.000Z' }, eve));
 }
 
-console.log('ok');
+// prefix filtering keeps matching tasks and subtasks whose parent matches
+{
+  const mixed = [
+    { id: 'p1', title: 'KnotDo — parent', status: 'todo' },
+    { id: 'c1', title: 'subtask without prefix', status: 'todo', parentId: 'p1' },
+    { id: 'p2', title: 'Other — parent', status: 'todo' },
+    { id: 'c2', title: 'other subtask', status: 'todo', parentId: 'p2' },
+  ];
+  assert.deepStrictEqual(T.filterByPrefix(mixed, P).map((x) => x.id), ['p1', 'c1']);
+  assert.deepStrictEqual(T.filterByPrefix(mixed, '').map((x) => x.id), ['p1', 'c1', 'p2', 'c2']);
+}
+
+// local upsert: inserts new tasks, replaces existing by id (including recurring advancement), stays pure
+{
+  const base = [
+    { id: '1', title: 'daily', status: 'todo', dueDate: '2026-10-17T12:00:00.000Z', position: 1000 },
+    { id: '2', title: 'second', status: 'todo', position: 2000 },
+  ];
+  const updated = T.upsertTasks(base, [
+    { id: '1', title: 'daily', status: 'todo', dueDate: '2026-10-18T12:00:00.000Z', position: 1000 },
+    { id: '3', title: 'new', status: 'todo', position: 3000 },
+  ]);
+  assert.strictEqual(base.length, 2);
+  assert.strictEqual(base[0].dueDate, '2026-10-17T12:00:00.000Z');
+  assert.deepStrictEqual(updated.map((x) => x.id), ['1', '2', '3']);
+  assert.strictEqual(updated[0].dueDate, '2026-10-18T12:00:00.000Z');
+  assert.strictEqual(updated[0].status, 'todo');
+}
+
+// cascade delete: removes deleted task and all subtasks whose parentId matches
+{
+  const base = [
+    { id: 'p1', title: 'parent', status: 'todo' },
+    { id: 'c1', title: 'child 1', status: 'todo', parentId: 'p1' },
+    { id: 'c2', title: 'child 2', status: 'in_progress', parentId: 'p1' },
+    { id: 'p2', title: 'keep', status: 'todo' },
+  ];
+  const after = T.removeTasks(base, ['p1']);
+  assert.strictEqual(base.length, 4);
+  assert.deepStrictEqual(after.map((x) => x.id), ['p2']);
+}
+
+// extension integration: cancel no-ops, local reconciliation, recurring completion, cascade delete, error recovery
+async function testExtension() {
+  const Module = require('module');
+  const path = require('path');
+
+  const commands = {};
+  const errors = [];
+  let checkboxHandler;
+  let treeDataProvider;
+  let changeEvents = 0;
+  const subscriptions = [];
+  let configValues = { list: 'list-1', titlePrefix: 'KnotDo — ', apiUrl: 'https://knotdo.app', showCompleted: false };
+  let nextInputBox;
+  let nextQuickPick;
+  let nextWarningMessage;
+  let activeTextEditor;
+
+  class EventEmitter {
+    constructor() {
+      this._listeners = [];
+      this.event = (fn) => {
+        this._listeners.push(fn);
+        return { dispose: () => {} };
+      };
+    }
+    fire(v) {
+      changeEvents++;
+      for (const fn of this._listeners) fn(v);
+    }
+  }
+
+  let view;
+  const vscodeMock = {
+    EventEmitter,
+    TreeItem: class TreeItem { constructor(label, state) { this.label = label; this.collapsibleState = state; } },
+    TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+    TreeItemCheckboxState: { Unchecked: 0, Checked: 1 },
+    MarkdownString: class MarkdownString { constructor(v) { this.value = v || ''; } appendText(t) { this.value += t; } },
+    Range: class Range { constructor(a, b, c, d) { this.a = a; this.b = b; this.c = c; this.d = d; } },
+    ConfigurationTarget: { Global: 1, Workspace: 2 },
+    Uri: { parse: (s) => s, joinPath: (a, b) => `${a}/${b}` },
+    workspace: {
+      workspaceFolders: [{ uri: '/ws' }],
+      asRelativePath: () => 'src/app.js',
+      getConfiguration: () => ({
+        get: (k) => configValues[k],
+        update: async (k, v) => { configValues[k] = v; },
+      }),
+      onDidChangeConfiguration: () => ({ dispose: () => {} }),
+    },
+    window: {
+      get activeTextEditor() { return activeTextEditor; },
+      createTreeView: (_id, opts) => {
+        treeDataProvider = opts.treeDataProvider;
+        view = {
+          description: '',
+          badge: undefined,
+          onDidChangeCheckboxState: (fn) => { checkboxHandler = fn; return { dispose: () => {} }; },
+          dispose: () => {},
+        };
+        return view;
+      },
+      showInputBox: async () => nextInputBox,
+      showQuickPick: async () => nextQuickPick,
+      showWarningMessage: async () => nextWarningMessage,
+      showErrorMessage: (msg) => { errors.push(msg); },
+      showInformationMessage: () => {},
+      onDidChangeWindowState: () => ({ dispose: () => {} }),
+    },
+    commands: {
+      executeCommand: async () => {},
+      registerCommand: (id, fn) => { commands[id] = fn; return { dispose: () => {} }; },
+    },
+    env: { openExternal: () => {} },
+  };
+
+  const origLoad = Module._load;
+  const origFetch = global.fetch;
+  Module._load = function (request, parent, isMain) {
+    if (request === 'vscode') return vscodeMock;
+    return origLoad.apply(this, arguments);
+  };
+
+  let serverTasks = [
+    { id: 'p1', listId: 'list-1', title: 'KnotDo — Parent', status: 'todo', priority: 'none', notes: 'initial', dueDate: '2026-10-17T12:00:00.000Z', position: 1000 },
+    { id: 'c1', listId: 'list-1', title: 'Child subtask', status: 'todo', priority: 'none', parentId: 'p1', position: 1000 },
+    { id: 'r1', listId: 'list-1', title: 'KnotDo — Recurring', status: 'todo', priority: 'high', dueDate: '2026-10-17T12:00:00.000Z', recurring: true, position: 2000 },
+    { id: 'o1', listId: 'list-1', title: 'Other — Ignored', status: 'todo', priority: 'none', position: 3000 },
+  ];
+
+  const requests = [];
+  let failNextWrite = null;
+
+  global.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const body = opts.body ? JSON.parse(opts.body) : undefined;
+    requests.push({ method, url, body });
+
+    if (method !== 'GET' && failNextWrite) {
+      const err = failNextWrite;
+      failNextWrite = null;
+      return { ok: false, status: 500, json: async () => ({ error: err }) };
+    }
+    if (method === 'GET' && url.includes('/lists')) {
+      return { ok: true, status: 200, json: async () => ({ lists: [{ id: 'list-1', name: 'Work' }] }) };
+    }
+    if (method === 'GET' && url.includes('/tasks')) {
+      const status = new URL(url).searchParams.get('status');
+      return { ok: true, status: 200, json: async () => ({ tasks: serverTasks.filter((x) => x.status === status).map((x) => ({ ...x })) }) };
+    }
+    if (method === 'POST' && url.includes('/tasks')) {
+      const created = { id: 'new-1', status: 'todo', priority: 'none', position: 4000, ...body };
+      serverTasks.push(created);
+      return { ok: true, status: 201, json: async () => ({ task: { ...created } }) };
+    }
+    if (method === 'PATCH' && url.includes('/tasks')) {
+      const found = serverTasks.find((x) => x.id === body.id);
+      assert.ok(found, `missing task ${body.id}`);
+      if (found.recurring && body.status === 'done') {
+        found.status = 'todo';
+        found.dueDate = '2026-10-24T12:00:00.000Z';
+      } else {
+        Object.assign(found, body);
+        if (body.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(body.dueDate)) {
+          found.dueDate = `${body.dueDate}T12:00:00.000Z`;
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({ task: { ...found } }) };
+    }
+    if (method === 'DELETE' && url.includes('/tasks')) {
+      const before = serverTasks.length;
+      serverTasks = serverTasks.filter((x) => x.id !== body.id && x.parentId !== body.id);
+      return { ok: true, status: 200, json: async () => ({ ok: true, deleted: before - serverTasks.length }) };
+    }
+    throw new Error(`Unexpected request: ${method} ${url}`);
+  };
+
+  try {
+    const extPath = path.resolve(__dirname, 'extension.js');
+    delete require.cache[extPath];
+    const ext = require(extPath);
+    ext.activate({
+      subscriptions,
+      secrets: {
+        get: async () => 'kd_test',
+        store: async () => {},
+        onDidChange: () => ({ dispose: () => {} }),
+      },
+    });
+    // Wait for initial refresh
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(view.badge.value, 3); // p1, c1, r1 (o1 filtered out)
+
+    const rootNode = () => treeDataProvider.getChildren()[0];
+
+    // 1. Cancelled dialogs and unchanged edits issue 0 HTTP requests and 0 tree refreshes
+    requests.length = 0;
+    changeEvents = 0;
+    nextInputBox = undefined;
+    await commands['knotdo.add']();
+    activeTextEditor = {
+      selection: { isEmpty: true, active: { line: 0 }, start: { line: 0 } },
+      document: { uri: '/ws/src/app.js', lineAt: () => ({ range: { start: { line: 0 } } }), getText: () => '// TODO: test' },
+    };
+    await commands['knotdo.addFromSelection']();
+    await commands['knotdo.edit'](rootNode());
+    await commands['knotdo.editNotes'](rootNode());
+    await commands['knotdo.setDue'](rootNode());
+    nextQuickPick = undefined;
+    await commands['knotdo.setPriority'](rootNode());
+    nextWarningMessage = undefined;
+    await commands['knotdo.delete'](rootNode());
+    // Unchanged submissions
+    nextInputBox = 'Parent';
+    await commands['knotdo.edit'](rootNode());
+    nextInputBox = 'initial';
+    await commands['knotdo.editNotes'](rootNode());
+    nextInputBox = '2026-10-17';
+    await commands['knotdo.setDue'](rootNode());
+    nextQuickPick = 'none';
+    await commands['knotdo.setPriority'](rootNode());
+    assert.strictEqual(requests.length, 0, 'Cancelled/unchanged dialogs must fire 0 HTTP requests');
+    assert.strictEqual(changeEvents, 0, 'Cancelled/unchanged dialogs must not fire tree refresh');
+
+    // 2. Successful POST reconciles locally with 0 GETs
+    requests.length = 0;
+    nextInputBox = 'Fresh task';
+    await commands['knotdo.add']();
+    assert.deepStrictEqual(requests.map((r) => r.method), ['POST']);
+    assert.strictEqual(view.badge.value, 4);
+    assert.ok(treeDataProvider.getChildren().some((n) => n.id === 'new-1'));
+
+    // 3. Successful PATCH (edit, editNotes, setDue, setPriority) reconciles locally with 0 GETs
+    requests.length = 0;
+    nextInputBox = 'Parent renamed';
+    await commands['knotdo.edit'](rootNode());
+    assert.deepStrictEqual(requests.map((r) => r.method), ['PATCH']);
+    assert.strictEqual(rootNode().title, 'KnotDo — Parent renamed');
+
+    requests.length = 0;
+    nextInputBox = 'updated notes';
+    await commands['knotdo.editNotes'](rootNode());
+    assert.deepStrictEqual(requests.map((r) => r.method), ['PATCH']);
+    assert.strictEqual(rootNode().notes, 'updated notes');
+
+    requests.length = 0;
+    nextInputBox = '2026-10-25';
+    await commands['knotdo.setDue'](rootNode());
+    assert.deepStrictEqual(requests.map((r) => r.method), ['PATCH']);
+    assert.strictEqual(rootNode().dueDate, '2026-10-25T12:00:00.000Z');
+
+    requests.length = 0;
+    nextQuickPick = 'urgent';
+    await commands['knotdo.setPriority'](rootNode());
+    assert.deepStrictEqual(requests.map((r) => r.method), ['PATCH']);
+    assert.strictEqual(rootNode().priority, 'urgent');
+
+    // 4. Recurring task completion applies advanced dueDate and open status without GETs
+    requests.length = 0;
+    const recurringNode = treeDataProvider.getChildren().find((n) => n.id === 'r1');
+    await checkboxHandler({ items: [[recurringNode, vscodeMock.TreeItemCheckboxState.Checked]] });
+    assert.deepStrictEqual(requests.map((r) => r.method), ['PATCH']);
+    const afterRecurring = treeDataProvider.getChildren().find((n) => n.id === 'r1');
+    assert.strictEqual(afterRecurring.status, 'todo');
+    assert.strictEqual(afterRecurring.dueDate, '2026-10-24T12:00:00.000Z');
+    assert.strictEqual(view.badge.value, 4);
+
+    // 5. Cascade delete removes parent and subtasks locally with 0 GETs
+    requests.length = 0;
+    nextWarningMessage = 'Delete';
+    await commands['knotdo.delete'](rootNode());
+    assert.deepStrictEqual(requests.map((r) => r.method), ['DELETE']);
+    assert.strictEqual(view.badge.value, 2); // r1 + new-1 remain; p1 and c1 removed
+    assert.ok(!treeDataProvider.getChildren().some((n) => n.id === 'p1' || n.id === 'c1'));
+
+    // 6. Write failure displays error toast and triggers refresh()
+    requests.length = 0;
+    errors.length = 0;
+    failNextWrite = 'Server exploded';
+    const target = treeDataProvider.getChildren().find((n) => n.id === 'new-1');
+    await checkboxHandler({ items: [[target, vscodeMock.TreeItemCheckboxState.Checked]] });
+    assert.strictEqual(errors.length, 1);
+    assert.strictEqual(errors[0], 'KnotDo: Server exploded');
+    assert.ok(requests.some((r) => r.method === 'PATCH'));
+    assert.ok(requests.some((r) => r.method === 'GET' && r.url.includes('/lists')), 'Failure must trigger refresh()');
+    assert.ok(requests.some((r) => r.method === 'GET' && r.url.includes('/tasks')), 'Failure must refetch tasks');
+  } finally {
+    for (const s of subscriptions) if (s && typeof s.dispose === 'function') s.dispose();
+    Module._load = origLoad;
+    global.fetch = origFetch;
+  }
+}
+
+testExtension().then(() => console.log('ok')).catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

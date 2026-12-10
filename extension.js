@@ -36,6 +36,14 @@ function notVisible(what) {
   ).then((p) => (p === 'Open KnotDo Settings' ? vscode.env.openExternal(vscode.Uri.parse(`${base()}/settings`)) : p && linkList()));
 }
 
+function render() {
+  rows = T.filterByPrefix(rows, prefix());
+  view.description = [list?.name, prefix()].filter(Boolean).join(' · ');
+  const n = T.openCount(rows), late = rows.filter((t) => T.isOverdue(t)).length;
+  view.badge = n ? { value: n, tooltip: `${n} open${late ? `, ${late} overdue` : ''}` } : undefined;
+  changed.fire();
+}
+
 async function refresh() {
   try {
     const hasKey = !!(await ctx.secrets.get('knotdo.apiKey'));
@@ -48,19 +56,27 @@ async function refresh() {
     // ponytail: done view shows an arbitrary 500 when a list has more; the API has no paging or sort.
     const statuses = ['todo', 'in_progress', ...(cfg().get('showCompleted') ? ['done'] : [])];
     rows = list ? (await Promise.all(statuses.map((s) => api('GET', `/tasks?listId=${encodeURIComponent(list.id)}&status=${s}&limit=500`)))).flatMap((r) => r.tasks) : [];
-    const mine = new Set(rows.filter((t) => T.hasPrefix(t, prefix())).map((t) => t.id));
-    rows = rows.filter((t) => mine.has(t.id) || mine.has(t.parentId)); // subtasks follow their parent
-    view.description = [list?.name, prefix()].filter(Boolean).join(' · ');
-    const n = T.openCount(rows), late = rows.filter((t) => T.isOverdue(t)).length;
-    view.badge = n ? { value: n, tooltip: `${n} open${late ? `, ${late} overdue` : ''}` } : undefined;
+    render();
   } catch (e) {
     view.description = `⚠ ${e.message}`;
+    changed.fire();
   }
-  changed.fire();
 }
 
-// Run a mutation then refresh; errors surface as a toast.
-const mutate = (fn) => async (...a) => { try { await fn(...a); } catch (e) { fail(e); } await refresh(); };
+// Run a mutation and reconcile its response locally; skip no-ops/cancels; on error, toast and refresh.
+const mutate = (fn) => async (...a) => {
+  try {
+    const res = await fn(...a);
+    if (!res) return;
+    if (res.refresh) return await refresh();
+    if (res.upsert) rows = T.upsertTasks(rows, res.upsert);
+    if (res.remove) rows = T.removeTasks(rows, res.remove);
+    render();
+  } catch (e) {
+    fail(e);
+    await refresh();
+  }
+};
 
 const provider = {
   onDidChangeTreeData: changed.event,
@@ -120,11 +136,13 @@ async function linkList() {
 }
 
 const create = mutate(async (title, notes) => {
-  if (title) await api('POST', '/tasks', { listId: list.id, title: T.addPrefix(title, prefix()), ...(notes && { notes }) });
+  if (!title || !title.trim()) return null;
+  const { task } = await api('POST', '/tasks', { listId: list.id, title: T.addPrefix(title.trim(), prefix()), ...(notes && { notes }) });
+  return task ? { upsert: [task] } : { refresh: true };
 });
 
 async function add() {
-  create(await vscode.window.showInputBox({ prompt: `New task in ${list.name}` }));
+  return create(await vscode.window.showInputBox({ prompt: `New task in ${list.name}` }));
 }
 
 async function addFromSelection() {
@@ -132,19 +150,24 @@ async function addFromSelection() {
   if (!ed) return;
   const sel = ed.selection.isEmpty ? ed.document.lineAt(ed.selection.active.line).range : ed.selection;
   const s = T.fromSelection(ed.document.getText(sel), vscode.workspace.asRelativePath(ed.document.uri, false).replace(/\\/g, '/'), sel.start.line + 1);
-  create(await vscode.window.showInputBox({ prompt: `New task in ${list.name}`, value: s.title }), s.notes);
+  return create(await vscode.window.showInputBox({ prompt: `New task in ${list.name}`, value: s.title }), s.notes);
 }
 
 const patch = (t, fields) => api('PATCH', '/tasks', { id: t.id, ...fields });
 
 const edit = mutate(async (t) => {
   const title = await vscode.window.showInputBox({ prompt: 'Task title', value: T.stripPrefix(t.title, prefix()) });
-  if (title && T.addPrefix(title, prefix()) !== t.title) await patch(t, { title: T.addPrefix(title, prefix()) });
+  const next = title && title.trim() ? T.addPrefix(title.trim(), prefix()) : null;
+  if (!next || next === t.title) return null;
+  const { task } = await patch(t, { title: next });
+  return task ? { upsert: [task] } : { refresh: true };
 });
 
 const editNotes = mutate(async (t) => {
   const notes = await vscode.window.showInputBox({ prompt: 'Notes (empty clears)', value: t.notes || '' });
-  if (notes !== undefined) await patch(t, { notes });
+  if (notes === undefined || notes === (t.notes || '')) return null;
+  const { task } = await patch(t, { notes });
+  return task ? { upsert: [task] } : { refresh: true };
 });
 
 const setDue = mutate(async (t) => {
@@ -153,17 +176,26 @@ const setDue = mutate(async (t) => {
     value: t.dueDate ? t.dueDate.slice(0, 10) : '',
     validateInput: (s) => (T.parseDue(s) === undefined ? 'Not a date' : null),
   });
-  if (v !== undefined) await patch(t, { dueDate: T.parseDue(v) });
+  if (v === undefined) return null;
+  const dueDate = T.parseDue(v);
+  const current = t.dueDate ? t.dueDate.slice(0, 10) : null;
+  if (dueDate === undefined || dueDate === current) return null;
+  const { task } = await patch(t, { dueDate });
+  return task ? { upsert: [task] } : { refresh: true };
 });
 
 const setPriority = mutate(async (t) => {
   const p = await vscode.window.showQuickPick(T.PRIORITIES, { placeHolder: `Priority (now: ${t.priority})` });
-  if (p) await patch(t, { priority: p });
+  if (!p || p === t.priority) return null;
+  const { task } = await patch(t, { priority: p });
+  return task ? { upsert: [task] } : { refresh: true };
 });
 
 const del = mutate(async (t) => {
   const ok = await vscode.window.showWarningMessage(`Delete "${t.title}"${t.children.length ? ' and its subtasks' : ''}?`, { modal: true }, 'Delete');
-  if (ok) await api('DELETE', '/tasks', { id: t.id });
+  if (!ok) return null;
+  await api('DELETE', '/tasks', { id: t.id });
+  return { remove: [t.id] };
 });
 
 function activate(context) {
@@ -175,7 +207,15 @@ function activate(context) {
     view,
     { dispose: () => clearInterval(timer) },
     view.onDidChangeCheckboxState(mutate(async (e) => {
-      for (const [t, s] of e.items) await patch(t, { status: s === vscode.TreeItemCheckboxState.Checked ? 'done' : 'todo' });
+      if (!e.items?.length) return null;
+      const upsert = [];
+      let missing = false;
+      for (const [t, s] of e.items) {
+        const { task } = await patch(t, { status: s === vscode.TreeItemCheckboxState.Checked ? 'done' : 'todo' });
+        if (task) upsert.push(task);
+        else missing = true;
+      }
+      return missing ? { refresh: true } : { upsert };
     })),
     vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('knotdo') && refresh()),
     vscode.window.onDidChangeWindowState((s) => s.focused && refresh()),

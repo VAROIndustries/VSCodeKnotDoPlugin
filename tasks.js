@@ -63,6 +63,36 @@ const hasPrefix = (t, prefix) => !prefix || startsWith(t.title, prefix);
 const stripPrefix = (title, prefix) => (prefix && startsWith(title, prefix) ? title.slice(prefix.length) : title);
 const addPrefix = (title, prefix) => (prefix && !startsWith(title, prefix) ? prefix + title : title);
 
+// Keep tasks matching the workspace prefix and any subtasks whose parent matches.
+function filterByPrefix(rows, prefix) {
+  if (!prefix) return rows;
+  const mine = new Set(rows.filter((t) => hasPrefix(t, prefix)).map((t) => t.id));
+  return rows.filter((t) => mine.has(t.id) || mine.has(t.parentId));
+}
+
+// Reconcile server-returned task objects into local rows by id without mutating input.
+function upsertTasks(rows, incoming) {
+  const list = Array.isArray(incoming) ? incoming : [incoming];
+  const byId = new Map();
+  for (const t of list) if (t && t.id) byId.set(t.id, t);
+  if (!byId.size) return rows;
+  const next = rows.map((t) => {
+    if (!byId.has(t.id)) return t;
+    const updated = byId.get(t.id);
+    byId.delete(t.id);
+    return updated;
+  });
+  for (const t of byId.values()) next.push(t);
+  return next;
+}
+
+// Remove deleted task IDs and any local subtasks whose parentId matches (mirrors backend cascade delete).
+function removeTasks(rows, ids) {
+  const gone = new Set(Array.isArray(ids) ? ids : [ids]);
+  if (!gone.size) return rows;
+  return rows.filter((t) => !gone.has(t.id) && !gone.has(t.parentId));
+}
+
 const openCount = (rows) => rows.filter((t) => t.status === 'todo' || t.status === 'in_progress').length;
 
 // Task from an editor selection: title = first line of the selection, notes = where it came from.
@@ -72,4 +102,4 @@ function fromSelection(text, relPath, line) {
   return { title, notes: `${relPath}:${line}${text.includes('\n') ? `\n\n${text.trim()}` : ''}` };
 }
 
-module.exports = { PRIORITIES, hasPrefix, stripPrefix, addPrefix, findList, parseDue, dueLabel, isOverdue, tree, describe, openCount, fromSelection };
+module.exports = { PRIORITIES, hasPrefix, stripPrefix, addPrefix, filterByPrefix, upsertTasks, removeTasks, findList, parseDue, dueLabel, isOverdue, tree, describe, openCount, fromSelection };
