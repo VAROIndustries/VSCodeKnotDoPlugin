@@ -2,7 +2,7 @@
   "name": "knotdo",
   "displayName": "KnotDo",
   "description": "Link a KnotDo list to a workspace and work its tasks from VS Code: tick off, add, edit, and capture tasks from code.",
-  "version": "0.1.2",
+  "version": "0.1.4",
   "publisher": "varoindustries",
   "repository": {
     "type": "git",
@@ -37,7 +37,9 @@
           "type": "string",
           "default": "https://knotdo.app",
           "scope": "application",
-          "description": "KnotDo base URL."
+          "pattern": "^(https://[^\\s/@?#]+|http://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?)(/[^\\s?#]*)?$",
+          "patternErrorMessage": "Must be an https:// URL (or http://localhost, http://127.0.0.1, or http://[::1] for local development) without embedded credentials.",
+          "description": "KnotDo base URL. Must use https:// (or http:// on localhost, 127.0.0.1, or [::1] for local development)."
         },
         "knotdo.showCompleted": {
           "type": "boolean",

@@ -1,4 +1,5 @@
 // Pure helpers (no vscode import) so test.js can run them under plain node.
+const path = require('path');
 const PRIORITIES = ['none', 'low', 'medium', 'high', 'urgent'];
 // Tree descriptions render text literally (no $(codicon) support), so priority is a plain word; low/medium stay silent.
 const PRIORITY_TAG = { urgent: 'urgent', high: 'high' };
@@ -101,4 +102,49 @@ function fromSelection(text, relPath, line) {
   return { title, notes: `${relPath}:${line}${text.includes('\n') ? `\n\n${text.trim()}` : ''}` };
 }
 
-module.exports = { PRIORITIES, hasPrefix, stripPrefix, addPrefix, findList, parseDue, dueLabel, isOverdue, tree, describe, openCount, fromSelection };
+// Escape Markdown syntax tokens so untrusted task text renders literally inside MarkdownString.
+const escapeMarkdown = (text) => String(text ?? '').replace(/[\\`*_{}[\]()#+\-.!~|<>]/g, '\\$&');
+
+// Parse a leading "relative/path.ext:12" note into a validated workspace-relative path and 0-based line.
+function parseCodeLocation(notes) {
+  if (typeof notes !== 'string') return undefined;
+  const m = /^([\w./-]+\.\w+):(\d+)\b/.exec(notes);
+  if (!m) return undefined;
+  const rawPath = m[1];
+  if (rawPath.startsWith('/') || rawPath.includes('\\') || rawPath.includes(':')) return undefined;
+  if (rawPath.split('/').includes('..')) return undefined;
+  const relPath = path.posix.normalize(rawPath);
+  if (!relPath || relPath === '.' || relPath === '..' || relPath.startsWith('../') || path.posix.isAbsolute(relPath)) return undefined;
+  const lineNum = Number(m[2]);
+  if (!Number.isSafeInteger(lineNum) || lineNum < 1) return undefined;
+  return { relPath, line: lineNum - 1 };
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+// Validate knotdo.apiUrl: require https:// (or http:// on loopback only), reject credentials and query/hash.
+function parseApiUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error('Invalid knotdo.apiUrl: must be an https:// URL');
+  }
+  let u;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    throw new Error('Invalid knotdo.apiUrl: malformed URL');
+  }
+  if (u.username || u.password) {
+    throw new Error('Invalid knotdo.apiUrl: embedded credentials are not allowed');
+  }
+  if (u.search || u.hash) {
+    throw new Error('Invalid knotdo.apiUrl: query strings and fragments are not allowed');
+  }
+  const isHttps = u.protocol === 'https:';
+  const isLoopbackHttp = u.protocol === 'http:' && LOOPBACK_HOSTS.has(u.hostname);
+  if (!isHttps && !isLoopbackHttp) {
+    throw new Error('Invalid knotdo.apiUrl: must use https:// (http:// is only allowed for localhost, 127.0.0.1, or [::1])');
+  }
+  return u.origin + u.pathname.replace(/\/+$/, '');
+}
+
+module.exports = { PRIORITIES, hasPrefix, stripPrefix, addPrefix, findList, parseDue, dueLabel, isOverdue, tree, describe, openCount, fromSelection, escapeMarkdown, parseCodeLocation, parseApiUrl };
