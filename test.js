@@ -75,4 +75,333 @@ assert.strictEqual(T.addPrefix('ship it', ''), 'ship it');
   assert.ok(!T.isOverdue({ status: 'todo', dueDate: '2026-10-17T12:00:00.000Z' }, eve));
 }
 
-console.log('ok');
+// Extension integration tests (mocked vscode + fetch, no vscode dependency in tasks.js)
+const Module = require('module');
+
+function createHarness({ config = {}, apiKey = 'kd_test', fetchImpl }) {
+  const cfgValues = { apiUrl: 'https://knotdo.test', list: '', listName: '', titlePrefix: '', showCompleted: false, ...config };
+  const contexts = {};
+  const commands = {};
+  const warnings = [];
+  const errors = [];
+  let checkboxHandler;
+  let treeProvider;
+  const changeListeners = [];
+
+  const mockVscode = {
+    EventEmitter: class {
+      constructor() {
+        this.event = (fn) => {
+          changeListeners.push(fn);
+          return { dispose() {} };
+        };
+      }
+      fire() {
+        for (const fn of [...changeListeners]) fn();
+      }
+    },
+    TreeItem: class { constructor(label, state) { this.label = label; this.collapsibleState = state; } },
+    TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+    TreeItemCheckboxState: { Unchecked: 0, Checked: 1 },
+    MarkdownString: class { constructor(v) { this.value = v; } appendText(t) { this.value += t; } },
+    Range: class {},
+    Uri: { parse: (s) => s, joinPath: (...a) => a.join('/') },
+    ConfigurationTarget: { Global: 1, Workspace: 2 },
+    workspace: {
+      getConfiguration: () => ({
+        get: (k) => cfgValues[k],
+        update: async (k, v) => { cfgValues[k] = v; },
+      }),
+      onDidChangeConfiguration: () => ({ dispose() {} }),
+      workspaceFolders: [],
+    },
+    window: {
+      createTreeView: (_id, opts) => {
+        treeProvider = opts.treeDataProvider;
+        return {
+          description: '',
+          badge: undefined,
+          onDidChangeCheckboxState: (fn) => {
+            checkboxHandler = fn;
+            return { dispose() {} };
+          },
+          dispose() {},
+        };
+      },
+      showWarningMessage: (...args) => {
+        warnings.push(args[0]);
+        return Promise.resolve(undefined);
+      },
+      showErrorMessage: (msg) => { errors.push(msg); },
+      onDidChangeWindowState: () => ({ dispose() {} }),
+    },
+    commands: {
+      executeCommand: async (cmd, k, v) => { if (cmd === 'setContext') contexts[k] = v; },
+      registerCommand: (id, fn) => {
+        commands[id] = fn;
+        return { dispose() {} };
+      },
+    },
+    env: { openExternal: () => {} },
+  };
+
+  const origLoad = Module._load;
+  const origFetch = global.fetch;
+  Module._load = function (request, parent, isMain) {
+    if (request === 'vscode') return mockVscode;
+    return origLoad.call(this, request, parent, isMain);
+  };
+  global.fetch = fetchImpl;
+
+  const extPath = require.resolve('./extension');
+  delete require.cache[extPath];
+  const ext = require('./extension');
+  const context = {
+    subscriptions: [],
+    secrets: {
+      get: async (k) => (k === 'knotdo.apiKey' ? apiKey : undefined),
+      store: async () => {},
+      onDidChange: () => ({ dispose() {} }),
+    },
+  };
+
+  const waitNextChange = () => new Promise((resolve) => {
+    const fn = () => {
+      const i = changeListeners.indexOf(fn);
+      if (i !== -1) changeListeners.splice(i, 1);
+      resolve();
+    };
+    changeListeners.push(fn);
+  });
+
+  const cleanup = () => {
+    for (const s of context.subscriptions) if (s && typeof s.dispose === 'function') s.dispose();
+    Module._load = origLoad;
+    global.fetch = origFetch;
+    delete require.cache[extPath];
+  };
+
+  return {
+    ext, context, contexts, commands, warnings, errors, waitNextChange, cleanup,
+    getCheckboxHandler: () => checkboxHandler,
+    getRows: () => treeProvider.getChildren(),
+  };
+}
+
+const jsonRes = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+
+async function runExtensionTests() {
+  // 1. Saved list ID: GET /lists and GET /tasks start concurrently in 1 RTT wave
+  {
+    const started = [];
+    let releaseWave;
+    const waveGate = new Promise((r) => { releaseWave = r; });
+    const h = createHarness({
+      config: { list: 'list-1' },
+      fetchImpl: async (url) => {
+        const path = url.replace('https://knotdo.test/api/v1', '');
+        started.push(path);
+        if (started.length === 3) releaseWave();
+        await waveGate;
+        if (path === '/lists') return jsonRes({ lists: [{ id: 'list-1', name: 'Work' }] });
+        if (path.includes('status=todo')) return jsonRes({ tasks: [{ id: 't1', title: 'Alpha', status: 'todo', position: 1 }] });
+        if (path.includes('status=in_progress')) return jsonRes({ tasks: [{ id: 't2', title: 'Beta', status: 'in_progress', position: 2 }] });
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    try {
+      const done = h.waitNextChange();
+      h.ext.activate(h.context);
+      await done;
+      assert.strictEqual(started.length, 3);
+      assert.ok(started.includes('/lists'));
+      assert.ok(started.some((p) => p.includes('/tasks?listId=list-1&status=todo')));
+      assert.ok(started.some((p) => p.includes('/tasks?listId=list-1&status=in_progress')));
+      assert.strictEqual(h.contexts['knotdo.linked'], true);
+      assert.deepStrictEqual(h.getRows().map((t) => t.id), ['t1', 't2']);
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // 2. Manual list name: falls back to resolved list.id on first refresh, then caches ID for 1-wave refresh
+  {
+    const requests = [];
+    let secondWaveStarted = 0;
+    let releaseSecondWave;
+    const secondWaveGate = new Promise((r) => { releaseSecondWave = r; });
+    let phase = 1;
+    const h = createHarness({
+      config: { list: 'Work' },
+      fetchImpl: async (url) => {
+        const path = url.replace('https://knotdo.test/api/v1', '');
+        requests.push(path);
+        if (phase === 2) {
+          secondWaveStarted++;
+          if (secondWaveStarted === 3) releaseSecondWave();
+          await secondWaveGate;
+        }
+        if (path === '/lists') return jsonRes({ lists: [{ id: 'list-1', name: 'Work' }] });
+        if (path.includes('listId=Work')) return jsonRes({ error: 'Not found' }, 404);
+        if (path.includes('listId=list-1&status=todo')) return jsonRes({ tasks: [{ id: 't1', title: 'Alpha', status: 'todo', position: 1 }] });
+        if (path.includes('listId=list-1&status=in_progress')) return jsonRes({ tasks: [] });
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    try {
+      const firstDone = h.waitNextChange();
+      h.ext.activate(h.context);
+      await firstDone;
+      assert.strictEqual(h.contexts['knotdo.linked'], true);
+      assert.deepStrictEqual(h.getRows().map((t) => t.id), ['t1']);
+      assert.ok(requests.some((p) => p.includes('listId=list-1&status=todo')));
+
+      // Second refresh should reuse cached list-1 in 1 parallel wave (3 requests total)
+      const countBefore = requests.length;
+      phase = 2;
+      await h.commands['knotdo.refresh']();
+      assert.strictEqual(requests.length - countBefore, 3);
+      assert.strictEqual(secondWaveStarted, 3);
+      assert.deepStrictEqual(h.getRows().map((t) => t.id), ['t1']);
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // 3. Hidden list: calls notVisible, sets knotdo.linked=false, and discards speculative rows
+  {
+    const h = createHarness({
+      config: { list: 'list-hidden', listName: 'Secret' },
+      fetchImpl: async (url) => {
+        const path = url.replace('https://knotdo.test/api/v1', '');
+        if (path === '/lists') return jsonRes({ lists: [{ id: 'other', name: 'Other' }] });
+        // Even if speculative task endpoint returns rows, they must be discarded
+        return jsonRes({ tasks: [{ id: 'leak', title: 'Should not show', status: 'todo', position: 1 }] });
+      },
+    });
+    try {
+      const done = h.waitNextChange();
+      h.ext.activate(h.context);
+      await done;
+      assert.strictEqual(h.warnings.length, 1);
+      assert.ok(h.warnings[0].includes('Secret'));
+      assert.strictEqual(h.contexts['knotdo.linked'], false);
+      assert.deepStrictEqual(h.getRows(), []);
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // 4. Batch checkbox toggle: dispatches all PATCH /tasks concurrently, then 1 parallel refresh wave (2 waves total)
+  {
+    let inFlight = 0;
+    let waves = 0;
+    let totalRequests = 0;
+    const patchStarted = [];
+    let releasePatches;
+    const patchGate = new Promise((r) => { releasePatches = r; });
+    let phase = 'activate';
+    const h = createHarness({
+      config: { list: 'list-1' },
+      fetchImpl: async (url, opts) => {
+        const path = url.replace('https://knotdo.test/api/v1', '');
+        if (phase === 'batch') {
+          totalRequests++;
+          if (inFlight === 0) waves++;
+          inFlight++;
+        }
+        try {
+          if (opts.method === 'PATCH') {
+            const body = JSON.parse(opts.body);
+            patchStarted.push(body.id);
+            if (patchStarted.length === 3) releasePatches();
+            await patchGate;
+            return jsonRes({ task: body });
+          }
+          await new Promise((r) => setTimeout(r, 15));
+          if (path === '/lists') return jsonRes({ lists: [{ id: 'list-1', name: 'Work' }] });
+          return jsonRes({ tasks: [] });
+        } finally {
+          if (phase === 'batch') inFlight--;
+        }
+      },
+    });
+    try {
+      const initDone = h.waitNextChange();
+      h.ext.activate(h.context);
+      await initDone;
+
+      phase = 'batch';
+      const items = [
+        [{ id: 't1', title: 'One' }, 1],
+        [{ id: 't2', title: 'Two' }, 1],
+        [{ id: 't3', title: 'Three' }, 1],
+      ];
+      await h.getCheckboxHandler()({ items });
+      assert.deepStrictEqual(patchStarted.sort(), ['t1', 't2', 't3']);
+      assert.strictEqual(waves, 2);
+      assert.strictEqual(totalRequests, 6);
+      assert.strictEqual(h.errors.length, 0);
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // 5. Partial failure in batch checkbox toggle: all PATCHes settle, error toast shown, refresh still runs
+  {
+    const settled = [];
+    let refreshCount = 0;
+    let phase = 'activate';
+    const h = createHarness({
+      config: { list: 'list-1' },
+      fetchImpl: async (url, opts) => {
+        const path = url.replace('https://knotdo.test/api/v1', '');
+        if (opts.method === 'PATCH') {
+          const body = JSON.parse(opts.body);
+          await new Promise((r) => setTimeout(r, body.id === 't3' ? 25 : 5));
+          settled.push(body.id);
+          if (body.id === 't2') return jsonRes({ error: 'Task locked' }, 409);
+          return jsonRes({ task: body });
+        }
+        if (path === '/lists') {
+          if (phase === 'batch') {
+            assert.deepStrictEqual([...settled].sort(), ['t1', 't2', 't3']);
+            refreshCount++;
+          }
+          return jsonRes({ lists: [{ id: 'list-1', name: 'Work' }] });
+        }
+        if (path.includes('status=todo')) return jsonRes({ tasks: [{ id: 't2', title: 'Two', status: 'todo', position: 1 }] });
+        return jsonRes({ tasks: [] });
+      },
+    });
+    try {
+      const initDone = h.waitNextChange();
+      h.ext.activate(h.context);
+      await initDone;
+
+      phase = 'batch';
+      await h.getCheckboxHandler()({
+        items: [
+          [{ id: 't1', title: 'One' }, 1],
+          [{ id: 't2', title: 'Two' }, 1],
+          [{ id: 't3', title: 'Three' }, 1],
+        ],
+      });
+      assert.deepStrictEqual(settled.sort(), ['t1', 't2', 't3']);
+      assert.strictEqual(h.errors.length, 1);
+      assert.ok(h.errors[0].includes('Task locked'));
+      assert.strictEqual(refreshCount, 1);
+      assert.deepStrictEqual(h.getRows().map((t) => t.id), ['t2']);
+    } finally {
+      h.cleanup();
+    }
+  }
+}
+
+runExtensionTests().then(
+  () => console.log('ok'),
+  (e) => {
+    console.error(e);
+    process.exit(1);
+  },
+);

@@ -41,13 +41,33 @@ async function refresh() {
     const hasKey = !!(await ctx.secrets.get('knotdo.apiKey'));
     await setCtx('hasKey', hasKey);
     const ref = cfg().get('list');
-    list = hasKey && ref ? T.findList((await api('GET', '/lists')).lists, ref) : undefined;
-    if (hasKey && ref && !list) notVisible(`the list "${cfg().get('listName') || ref}"`);
-    await setCtx('linked', !!list);
     // Fetch per status: done tasks pile up and would crowd open ones out of the 500-row cap.
     // ponytail: done view shows an arbitrary 500 when a list has more; the API has no paging or sort.
     const statuses = ['todo', 'in_progress', ...(cfg().get('showCompleted') ? ['done'] : [])];
-    rows = list ? (await Promise.all(statuses.map((s) => api('GET', `/tasks?listId=${encodeURIComponent(list.id)}&status=${s}&limit=500`)))).flatMap((r) => r.tasks) : [];
+    const fetchStatus = (id, s) => api('GET', `/tasks?listId=${encodeURIComponent(id)}&status=${s}&limit=500`);
+    if (hasKey && ref) {
+      const specId = (list && T.findList([list], ref) ? list.id : ref);
+      const [listsRes, ...specRes] = await Promise.all([
+        api('GET', '/lists'),
+        ...statuses.map((s) => fetchStatus(specId, s).then((r) => ({ ok: true, r }), (e) => ({ ok: false, e }))),
+      ]);
+      list = T.findList(listsRes.lists, ref);
+      if (!list) notVisible(`the list "${cfg().get('listName') || ref}"`);
+      await setCtx('linked', !!list);
+      if (!list) {
+        rows = [];
+      } else if (list.id === specId) {
+        const failed = specRes.find((x) => !x.ok);
+        if (failed) throw failed.e;
+        rows = specRes.flatMap((x) => x.r.tasks);
+      } else {
+        rows = (await Promise.all(statuses.map((s) => fetchStatus(list.id, s)))).flatMap((r) => r.tasks);
+      }
+    } else {
+      list = undefined;
+      await setCtx('linked', false);
+      rows = [];
+    }
     const mine = new Set(rows.filter((t) => T.hasPrefix(t, prefix())).map((t) => t.id));
     rows = rows.filter((t) => mine.has(t.id) || mine.has(t.parentId)); // subtasks follow their parent
     view.description = [list?.name, prefix()].filter(Boolean).join(' · ');
@@ -175,7 +195,11 @@ function activate(context) {
     view,
     { dispose: () => clearInterval(timer) },
     view.onDidChangeCheckboxState(mutate(async (e) => {
-      for (const [t, s] of e.items) await patch(t, { status: s === vscode.TreeItemCheckboxState.Checked ? 'done' : 'todo' });
+      const results = await Promise.allSettled(
+        e.items.map(([t, s]) => patch(t, { status: s === vscode.TreeItemCheckboxState.Checked ? 'done' : 'todo' })),
+      );
+      const failed = results.find((r) => r.status === 'rejected');
+      if (failed) throw failed.reason;
     })),
     vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('knotdo') && refresh()),
     vscode.window.onDidChangeWindowState((s) => s.focused && refresh()),
