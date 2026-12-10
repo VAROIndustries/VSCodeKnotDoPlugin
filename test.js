@@ -75,4 +75,19 @@ assert.strictEqual(T.addPrefix('ship it', ''), 'ship it');
   assert.ok(!T.isOverdue({ status: 'todo', dueDate: '2026-10-17T12:00:00.000Z' }, eve));
 }
 
+// markdown escaping for tooltip titles
+assert.strictEqual(T.escapeMarkdown('Plain title 123'), 'Plain title 123');
+assert.strictEqual(
+  T.escapeMarkdown('Task** [Example Link](https://example.invalid) **'),
+  'Task\\*\\* \\[Example Link\\]\\(https://example\\.invalid\\) \\*\\*',
+);
+assert.strictEqual(
+  T.escapeMarkdown('\\`*_ { } [ ] ( ) # + - . ! ~ | < >'),
+  '\\\\\\`\\*\\_ \\{ \\} \\[ \\] \\( \\) \\# \\+ \\- \\. \\! \\~ \\| \\< \\>',
+);
+assert.strictEqual(T.escapeMarkdown(''), '');
+assert.strictEqual(T.escapeMarkdown(null), '');
+assert.strictEqual(T.escapeMarkdown(undefined), '');
+assert.strictEqual(T.escapeMarkdown(42), '42');
+
 console.log('ok');

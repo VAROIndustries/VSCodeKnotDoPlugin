@@ -71,7 +71,8 @@ const provider = {
     item.contextValue = 'task';
     item.description = T.describe(t);
     item.checkboxState = t.status === 'done' ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
-    const md = new vscode.MarkdownString(`**${t.title}**\n\n`);
+    const title = T.escapeMarkdown(t.title);
+    const md = new vscode.MarkdownString(title ? `**${title}**\n\n` : '');
     md.appendText([t.priority !== 'none' && `Priority: ${t.priority}`, t.dueDate && `Due: ${t.dueDate.slice(0, 10)} (${T.dueLabel(t.dueDate)})`].filter(Boolean).join('\n'));
     if (t.notes) md.appendText(`\n\n${t.notes}`);
     item.tooltip = md;

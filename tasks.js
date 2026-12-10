@@ -72,4 +72,7 @@ function fromSelection(text, relPath, line) {
   return { title, notes: `${relPath}:${line}${text.includes('\n') ? `\n\n${text.trim()}` : ''}` };
 }
 
-module.exports = { PRIORITIES, hasPrefix, stripPrefix, addPrefix, findList, parseDue, dueLabel, isOverdue, tree, describe, openCount, fromSelection };
+// Escape Markdown syntax tokens so untrusted task text renders literally inside MarkdownString.
+const escapeMarkdown = (text) => String(text ?? '').replace(/[\\`*_{}[\]()#+\-.!~|<>]/g, '\\$&');
+
+module.exports = { PRIORITIES, hasPrefix, stripPrefix, addPrefix, findList, parseDue, dueLabel, isOverdue, tree, describe, openCount, fromSelection, escapeMarkdown };
