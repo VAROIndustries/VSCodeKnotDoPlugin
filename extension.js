@@ -1,3 +1,4 @@
+const path = require('path');
 const vscode = require('vscode');
 const T = require('./tasks');
 
@@ -8,7 +9,7 @@ const FOCUS_COOLDOWN_MS = 30 * 1000;
 const REFRESH_CONFIG_KEYS = ['knotdo.list', 'knotdo.titlePrefix', 'knotdo.apiUrl', 'knotdo.showCompleted'];
 const cfg = () => vscode.workspace.getConfiguration('knotdo');
 const prefix = () => cfg().get('titlePrefix');
-const base = () => cfg().get('apiUrl').replace(/\/+$/, '');
+const base = () => T.parseApiUrl(cfg().get('apiUrl'));
 
 let ctx, view, list, rows = [];
 let activeController = null, refreshGen = 0, debounceTimer = null, lastRefreshAt = 0, disposed = false, windowFocused = true;
@@ -25,26 +26,34 @@ async function api(method, route, body, signal) {
   const key = await ctx.secrets.get('knotdo.apiKey');
   if (signal?.aborted) throw abortError();
   if (!key) throw new Error('No API key set');
+  const url = `${base()}/api/v1${route}`;
   const ctrl = new AbortController();
   let timedOut = false;
   const onAbort = () => ctrl.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
+  // A hung request would otherwise leave the tree stuck on stale data with no error.
   const timer = setTimeout(() => {
     timedOut = true;
     ctrl.abort();
   }, API_TIMEOUT_MS);
   try {
-    const res = await fetch(`${base()}/api/v1${route}`, {
+    const res = await fetch(url, {
       method,
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
       body: body && JSON.stringify(body),
+      redirect: 'error',
       signal: ctrl.signal,
     });
     const json = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
     return json;
   } catch (e) {
-    if (timedOut && !signal?.aborted) throw new Error('Request timed out');
+    if ((timedOut && !signal?.aborted) || e?.name === 'TimeoutError') {
+      throw new Error('KnotDo API timed out');
+    }
+    if (e?.cause?.message && /redirect/i.test(e.cause.message)) {
+      throw new Error('Unexpected HTTP redirect from KnotDo API');
+    }
     throw e;
   } finally {
     clearTimeout(timer);
@@ -63,7 +72,17 @@ function notVisible(what) {
   vscode.window.showWarningMessage(
     `KnotDo: ${what} isn't visible to your API key. In KnotDo → Workspace Settings → API Keys → "API-accessible lists", tick it (or untick every list to expose them all), then Refresh.`,
     'Open KnotDo Settings', 'Link a Different List',
-  ).then((p) => (p === 'Open KnotDo Settings' ? vscode.env.openExternal(vscode.Uri.parse(`${base()}/settings`)) : p && linkList()));
+  ).then((p) => {
+    if (p === 'Open KnotDo Settings') {
+      try {
+        vscode.env.openExternal(vscode.Uri.parse(`${base()}/settings`));
+      } catch (e) {
+        fail(e);
+      }
+    } else if (p) {
+      linkList();
+    }
+  });
 }
 
 const isLinked = () => Boolean(cfg().get('list'));
@@ -141,7 +160,8 @@ const provider = {
     item.contextValue = 'task';
     item.description = T.describe(t);
     item.checkboxState = t.status === 'done' ? vscode.TreeItemCheckboxState.Checked : vscode.TreeItemCheckboxState.Unchecked;
-    const md = new vscode.MarkdownString(`**${t.title}**\n\n`);
+    const title = T.escapeMarkdown(t.title);
+    const md = new vscode.MarkdownString(title ? `**${title}**\n\n` : '');
     md.appendText([t.priority !== 'none' && `Priority: ${t.priority}`, t.dueDate && `Due: ${t.dueDate.slice(0, 10)} (${T.dueLabel(t.dueDate)})`].filter(Boolean).join('\n'));
     if (t.notes) md.appendText(`\n\n${t.notes}`);
     item.tooltip = md;
@@ -153,9 +173,14 @@ const provider = {
 
 // Notes starting with "relative/path.ext:12" (what Add Task from Selection writes) make the task click-to-open.
 function codeLocation(notes) {
-  const m = /^([\w./-]+\.\w+):(\d+)\b/.exec(notes || '');
+  const loc = T.parseCodeLocation(notes);
   const root = vscode.workspace.workspaceFolders?.[0]?.uri;
-  return m && root ? { uri: vscode.Uri.joinPath(root, m[1]), line: Number(m[2]) - 1 } : undefined;
+  if (!loc || !root) return undefined;
+  const uri = vscode.Uri.joinPath(root, loc.relPath);
+  if (typeof root.path !== 'string' || typeof uri?.path !== 'string') return undefined;
+  const rel = path.posix.relative(root.path, uri.path);
+  if (!rel || rel === '..' || rel.startsWith('../') || path.posix.isAbsolute(rel)) return undefined;
+  return { uri, line: loc.line };
 }
 
 async function setApiKey() {
