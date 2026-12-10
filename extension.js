@@ -1,3 +1,4 @@
+const path = require('path');
 const vscode = require('vscode');
 const T = require('./tasks');
 
@@ -83,9 +84,14 @@ const provider = {
 
 // Notes starting with "relative/path.ext:12" (what Add Task from Selection writes) make the task click-to-open.
 function codeLocation(notes) {
-  const m = /^([\w./-]+\.\w+):(\d+)\b/.exec(notes || '');
+  const loc = T.parseCodeLocation(notes);
   const root = vscode.workspace.workspaceFolders?.[0]?.uri;
-  return m && root ? { uri: vscode.Uri.joinPath(root, m[1]), line: Number(m[2]) - 1 } : undefined;
+  if (!loc || !root) return undefined;
+  const uri = vscode.Uri.joinPath(root, loc.relPath);
+  if (typeof root.path !== 'string' || typeof uri?.path !== 'string') return undefined;
+  const rel = path.posix.relative(root.path, uri.path);
+  if (!rel || rel === '..' || rel.startsWith('../') || path.posix.isAbsolute(rel)) return undefined;
+  return { uri, line: loc.line };
 }
 
 async function setApiKey() {
