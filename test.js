@@ -75,4 +75,519 @@ assert.strictEqual(T.addPrefix('ship it', ''), 'ship it');
   assert.ok(!T.isOverdue({ status: 'todo', dueDate: '2026-10-17T12:00:00.000Z' }, eve));
 }
 
-console.log('ok');
+// --- Extension refresh concurrency, timeout, debouncing, gating, and disposal tests ---
+const Module = require('module');
+
+function createHarness({ fetchImpl, initialConfig = {}, initialKey = 'kd_test', visible = true, focused = true } = {}) {
+  const configState = {
+    list: 'l1',
+    listName: 'Work',
+    titlePrefix: '',
+    apiUrl: 'https://knotdo.app',
+    showCompleted: false,
+    ...initialConfig,
+  };
+  const secretsState = initialKey ? { 'knotdo.apiKey': initialKey } : {};
+  const commands = new Map();
+  const configListeners = [];
+  const windowStateListeners = [];
+  const secretListeners = [];
+  const visibilityListeners = [];
+  const intervals = [];
+  const windowState = { focused };
+  let view, provider;
+  let quickPickHandler = async (items) => items[0];
+  let inputBoxQueue = [];
+  let quickPickCalls = 0;
+
+  const origSetInterval = global.setInterval;
+  const origClearInterval = global.clearInterval;
+  const origFetch = global.fetch;
+
+  global.setInterval = (fn, ms) => {
+    const handle = { fn, ms, cleared: false };
+    intervals.push(handle);
+    return handle;
+  };
+  global.clearInterval = (handle) => {
+    if (handle) handle.cleared = true;
+  };
+  global.fetch = fetchImpl;
+
+  const vscodeMock = {
+    EventEmitter: class {
+      constructor() {
+        this._l = [];
+        this.event = (fn) => {
+          this._l.push(fn);
+          return { dispose: () => { this._l = this._l.filter((x) => x !== fn); } };
+        };
+      }
+      fire(v) { this._l.forEach((fn) => fn(v)); }
+    },
+    ConfigurationTarget: { Global: 1, Workspace: 2 },
+    TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+    TreeItemCheckboxState: { Unchecked: 0, Checked: 1 },
+    TreeItem: class { constructor(label) { this.label = label; } },
+    MarkdownString: class { constructor(s) { this.value = s || ''; } appendText(s) { this.value += s; } },
+    Range: class {},
+    Uri: { parse: (s) => s, joinPath: (...a) => a.join('/') },
+    env: { openExternal: async () => {} },
+    commands: {
+      executeCommand: async () => {},
+      registerCommand: (id, fn) => { commands.set(id, fn); return { dispose: () => commands.delete(id) }; },
+    },
+    workspace: {
+      name: 'MyWorkspace',
+      workspaceFolders: [{ uri: '/workspace' }],
+      getConfiguration: () => ({
+        get: (k) => configState[k],
+        update: async (k, v) => {
+          configState[k] = v;
+          const ev = { affectsConfiguration: (s) => s === 'knotdo' || s === `knotdo.${k}` };
+          configListeners.forEach((fn) => fn(ev));
+        },
+      }),
+      onDidChangeConfiguration: (fn) => {
+        configListeners.push(fn);
+        return { dispose: () => { const i = configListeners.indexOf(fn); if (i >= 0) configListeners.splice(i, 1); } };
+      },
+    },
+    window: {
+      state: windowState,
+      createTreeView: (_id, opts) => {
+        provider = opts.treeDataProvider;
+        view = {
+          visible,
+          description: '',
+          badge: undefined,
+          onDidChangeCheckboxState: () => ({ dispose() {} }),
+          onDidChangeVisibility: (fn) => {
+            visibilityListeners.push(fn);
+            return { dispose: () => { const i = visibilityListeners.indexOf(fn); if (i >= 0) visibilityListeners.splice(i, 1); } };
+          },
+          dispose() {},
+        };
+        return view;
+      },
+      onDidChangeWindowState: (fn) => {
+        windowStateListeners.push(fn);
+        return { dispose: () => { const i = windowStateListeners.indexOf(fn); if (i >= 0) windowStateListeners.splice(i, 1); } };
+      },
+      showQuickPick: async (items) => { quickPickCalls++; return quickPickHandler(items); },
+      showInputBox: async () => inputBoxQueue.shift(),
+      showErrorMessage: async () => {},
+      showWarningMessage: async () => {},
+      showInformationMessage: async () => {},
+    },
+  };
+
+  const origLoad = Module._load;
+  Module._load = function (request) {
+    if (request === 'vscode') return vscodeMock;
+    return origLoad.apply(this, arguments);
+  };
+
+  const extPath = require.resolve('./extension');
+  delete require.cache[extPath];
+  const ext = require('./extension');
+
+  const ctx = {
+    subscriptions: [],
+    secrets: {
+      get: async (k) => secretsState[k],
+      store: async (k, v) => {
+        secretsState[k] = v;
+        secretListeners.forEach((fn) => fn({ key: k }));
+      },
+      onDidChange: (fn) => {
+        secretListeners.push(fn);
+        return { dispose: () => { const i = secretListeners.indexOf(fn); if (i >= 0) secretListeners.splice(i, 1); } };
+      },
+    },
+  };
+
+  ext.activate(ctx);
+
+  return {
+    ctx,
+    configState,
+    commands,
+    intervals,
+    windowState,
+    get view() { return view; },
+    get provider() { return provider; },
+    get quickPickCalls() { return quickPickCalls; },
+    setInputBoxQueue(q) { inputBoxQueue = q; },
+    setQuickPickHandler(fn) { quickPickHandler = fn; },
+    fireFocus(f) {
+      windowState.focused = f;
+      windowStateListeners.forEach((fn) => fn({ focused: f }));
+    },
+    fireVisibility(v) {
+      view.visible = v;
+      visibilityListeners.forEach((fn) => fn({ visible: v }));
+    },
+    fireConfig(keys) {
+      const set = new Set(keys);
+      const ev = { affectsConfiguration: (s) => (s === 'knotdo' && keys.some((k) => k.startsWith('knotdo.'))) || set.has(s) };
+      configListeners.forEach((fn) => fn(ev));
+    },
+    cleanup() {
+      for (const s of ctx.subscriptions) s.dispose?.();
+      global.setInterval = origSetInterval;
+      global.clearInterval = origClearInterval;
+      global.fetch = origFetch;
+      Module._load = origLoad;
+    },
+  };
+}
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const jsonRes = (data) => ({ ok: true, status: 200, json: async () => data });
+
+async function runExtensionTests() {
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on('unhandledRejection', onUnhandled);
+
+  // 1. Overlapping refreshes: first is aborted, late stale response discarded, second wins without warning icon
+  {
+    let callNum = 0;
+    const signals = [];
+    let releaseFirst;
+    const firstGate = new Promise((r) => { releaseFirst = r; });
+
+    const h = createHarness({
+      fetchImpl: async (url, opts) => {
+        signals.push(opts.signal);
+        callNum++;
+        if (url.includes('/lists')) {
+          // Startup call (#1) resolves quickly; manual call #1 (#4) stalls; manual call #2 (#5) resolves fast
+          if (callNum === 4) {
+            // Intentionally ignore abort to test generation-counter stale-write protection too
+            await firstGate;
+            return jsonRes({ lists: [{ id: 'l1', name: 'StaleList' }] });
+          }
+          if (callNum >= 5) {
+            return jsonRes({ lists: [{ id: 'l1', name: 'FreshList' }] });
+          }
+          return jsonRes({ lists: [{ id: 'l1', name: 'InitList' }] });
+        }
+        if (url.includes('status=todo')) {
+          if (callNum <= 3) return jsonRes({ tasks: [{ id: 'init', title: 'Init', status: 'todo', priority: 'none' }] });
+          if (callNum >= 5 && callNum <= 7) return jsonRes({ tasks: [{ id: 'fresh1', title: 'Fresh 1', status: 'todo', priority: 'none' }, { id: 'fresh2', title: 'Fresh 2', status: 'todo', priority: 'none' }] });
+          return jsonRes({ tasks: [{ id: 'stale', title: 'Stale', status: 'todo', priority: 'none' }] });
+        }
+        return jsonRes({ tasks: [] });
+      },
+    });
+
+    await wait(30);
+    assert.strictEqual(h.view.description, 'InitList');
+
+    const p1 = h.commands.get('knotdo.refresh')();
+    await wait(10); // let p1 reach fetch #4
+    const p2 = h.commands.get('knotdo.refresh')();
+    await p2;
+
+    // Signal for p1's /lists request must be aborted
+    assert.strictEqual(signals[3].aborted, true);
+    assert.strictEqual(h.view.description, 'FreshList');
+    assert.strictEqual(h.view.badge.value, 2);
+    assert.deepStrictEqual(h.provider.getChildren().map((t) => t.id), ['fresh1', 'fresh2']);
+
+    // Now release stale p1 response and ensure it cannot overwrite FreshList
+    releaseFirst();
+    await p1;
+    assert.strictEqual(h.view.description, 'FreshList');
+    assert.strictEqual(h.view.badge.value, 2);
+    assert.deepStrictEqual(h.provider.getChildren().map((t) => t.id), ['fresh1', 'fresh2']);
+    h.cleanup();
+  }
+
+  // 2. AbortError from canceled refresh does not overwrite view.description with warning icon
+  {
+    let reqCount = 0;
+    const h = createHarness({
+      fetchImpl: (url, opts) => new Promise((resolve, reject) => {
+        reqCount++;
+        const onAbort = () => {
+          const err = new Error('The operation was aborted');
+          err.name = 'AbortError';
+          reject(err);
+        };
+        if (opts.signal?.aborted) return onAbort();
+        opts.signal?.addEventListener('abort', onAbort, { once: true });
+        setTimeout(() => {
+          opts.signal?.removeEventListener('abort', onAbort);
+          if (url.includes('/lists')) resolve(jsonRes({ lists: [{ id: 'l1', name: 'Work' }] }));
+          else resolve(jsonRes({ tasks: [{ id: 't1', title: 'Task', status: 'todo', priority: 'none' }] }));
+        }, reqCount === 4 ? 100 : 5);
+      }),
+    });
+    await wait(30);
+    assert.strictEqual(h.view.description, 'Work');
+    const p1 = h.commands.get('knotdo.refresh')();
+    await wait(10);
+    const p2 = h.commands.get('knotdo.refresh')();
+    await Promise.all([p1, p2]);
+    assert.strictEqual(h.view.description, 'Work');
+    h.cleanup();
+  }
+
+  // 3. Hung fetch aborts after 15-second timeout, surfaces error in view.description, and does not block later refreshes
+  {
+    const origSetTimeout = global.setTimeout;
+    const capturedTimeouts = [];
+    let hangNext = false;
+    let hungSignal = null;
+
+    global.setTimeout = (fn, ms, ...args) => {
+      if (ms === 15000) {
+        const token = { fn, ms, cleared: false };
+        capturedTimeouts.push(token);
+        return token;
+      }
+      return origSetTimeout(fn, ms, ...args);
+    };
+    const origClearTimeout = global.clearTimeout;
+    global.clearTimeout = (t) => {
+      if (t && typeof t === 'object' && 'cleared' in t) { t.cleared = true; return; }
+      return origClearTimeout(t);
+    };
+
+    try {
+      const h = createHarness({
+        fetchImpl: (url, opts) => {
+          if (hangNext) {
+            hungSignal = opts.signal;
+            return new Promise((_resolve, reject) => {
+              opts.signal.addEventListener('abort', () => {
+                const err = new Error('Aborted');
+                err.name = 'AbortError';
+                reject(err);
+              }, { once: true });
+            });
+          }
+          if (url.includes('/lists')) return Promise.resolve(jsonRes({ lists: [{ id: 'l1', name: 'Recovered' }] }));
+          if (url.includes('status=todo')) return Promise.resolve(jsonRes({ tasks: [{ id: 'ok1', title: 'OK', status: 'todo', priority: 'none' }] }));
+          return Promise.resolve(jsonRes({ tasks: [] }));
+        },
+      });
+      await wait(30);
+      assert.strictEqual(h.view.description, 'Recovered');
+
+      hangNext = true;
+      capturedTimeouts.length = 0;
+      const hungPromise = h.commands.get('knotdo.refresh')();
+      await wait(10);
+      assert.strictEqual(capturedTimeouts.length, 1);
+      assert.strictEqual(capturedTimeouts[0].ms, 15000);
+      capturedTimeouts[0].fn(); // fire the 15s timeout
+      await hungPromise;
+
+      assert.strictEqual(hungSignal.aborted, true);
+      assert.ok(h.view.description.startsWith('⚠ '), `expected warning in view.description, got: ${h.view.description}`);
+
+      // Subsequent refresh must succeed and recover
+      hangNext = false;
+      await h.commands.get('knotdo.refresh')();
+      assert.strictEqual(h.view.description, 'Recovered');
+      assert.strictEqual(h.view.badge.value, 1);
+      h.cleanup();
+    } finally {
+      global.setTimeout = origSetTimeout;
+      global.clearTimeout = origClearTimeout;
+    }
+  }
+
+  // 4. Debounced onDidChangeConfiguration ignores listName-only changes and coalesces linkList to 4 HTTP requests
+  {
+    let requests = 0;
+    const h = createHarness({
+      fetchImpl: async (url) => {
+        requests++;
+        if (url.includes('/lists')) return jsonRes({ lists: [{ id: 'l1', name: 'Work' }] });
+        return jsonRes({ tasks: [{ id: 't1', title: 'Proj — Task', status: 'todo', priority: 'none' }] });
+      },
+    });
+    await wait(30);
+    requests = 0;
+
+    // listName-only change triggers 0 requests
+    h.fireConfig(['knotdo.listName']);
+    await wait(220);
+    assert.strictEqual(requests, 0);
+
+    // linkList updates list, listName, titlePrefix -> 1 GET /lists + 1 debounced refresh (3) = 4 requests
+    h.setInputBoxQueue(['Proj — ']);
+    await h.commands.get('knotdo.linkList')();
+    await wait(220);
+    assert.strictEqual(requests, 4);
+    h.cleanup();
+  }
+
+  // 5. setApiKey coalesces secrets.onDidChange with explicit refresh (3 requests) and awaits refresh before !list check
+  {
+    let requests = 0;
+    const h = createHarness({
+      fetchImpl: async (url) => {
+        requests++;
+        if (url.includes('/lists')) return jsonRes({ lists: [{ id: 'l1', name: 'Work' }] });
+        return jsonRes({ tasks: [{ id: 't1', title: 'Task', status: 'todo', priority: 'none' }] });
+      },
+    });
+    await wait(30);
+    requests = 0;
+
+    h.setInputBoxQueue(['kd_newkey']);
+    await h.commands.get('knotdo.setApiKey')();
+    await wait(220);
+    assert.strictEqual(requests, 3);
+    assert.strictEqual(h.quickPickCalls, 0);
+    h.cleanup();
+
+    // Unlinked workspace: setApiKey awaits refresh and then triggers linkList()
+    const h2 = createHarness({
+      initialConfig: { list: '' },
+      initialKey: '',
+      fetchImpl: async (url) => {
+        if (url.includes('/lists')) return jsonRes({ lists: [{ id: 'l1', name: 'Work' }] });
+        return jsonRes({ tasks: [] });
+      },
+    });
+    await wait(20);
+    h2.setInputBoxQueue(['kd_first', '']);
+    h2.setQuickPickHandler(async () => undefined); // cancel picker
+    await h2.commands.get('knotdo.setApiKey')();
+    await wait(20);
+    assert.strictEqual(h2.quickPickCalls, 1);
+    h2.cleanup();
+  }
+
+  // 6. Focus 30s cooldown, manual refresh bypass, visibility refresh, and 5-minute interval gating
+  {
+    const origDateNow = Date.now;
+    let fakeNow = 1_000_000;
+    Date.now = () => fakeNow;
+
+    try {
+      let requests = 0;
+      const h = createHarness({
+        fetchImpl: async (url) => {
+          requests++;
+          if (url.includes('/lists')) return jsonRes({ lists: [{ id: 'l1', name: 'Work' }] });
+          if (url.includes('status=todo')) return jsonRes({ tasks: [{ id: 't1', title: 'Task', status: 'todo', priority: 'none' }] });
+          return jsonRes({ tasks: [] });
+        },
+      });
+      await wait(30);
+      assert.strictEqual(requests, 3);
+      requests = 0;
+
+      // Rapid focus within 30s cooldown -> 0 requests
+      h.fireFocus(true);
+      h.fireFocus(true);
+      await wait(20);
+      assert.strictEqual(requests, 0);
+
+      // Manual refresh during cooldown -> immediate (3 requests)
+      await h.commands.get('knotdo.refresh')();
+      assert.strictEqual(requests, 3);
+      assert.strictEqual(h.view.badge.value, 1);
+      requests = 0;
+
+      // Advance past 30s cooldown, but view is hidden -> focus skips
+      fakeNow += 31_000;
+      h.fireVisibility(false);
+      h.fireFocus(true);
+      await wait(20);
+      assert.strictEqual(requests, 0);
+
+      // Showing hidden view when stale -> refreshes (3 requests)
+      h.fireVisibility(true);
+      await wait(30);
+      assert.strictEqual(requests, 3);
+      requests = 0;
+
+      // Showing view again within cooldown -> 0 requests
+      h.fireVisibility(false);
+      h.fireVisibility(true);
+      await wait(20);
+      assert.strictEqual(requests, 0);
+
+      // 5-minute interval gating: hidden -> skip, unfocused -> skip, unlinked -> skip, active -> run
+      const iv = h.intervals[0];
+      h.view.visible = false;
+      iv.fn();
+      await wait(20);
+      assert.strictEqual(requests, 0);
+
+      h.view.visible = true;
+      h.windowState.focused = false;
+      iv.fn();
+      await wait(20);
+      assert.strictEqual(requests, 0);
+
+      h.windowState.focused = true;
+      h.configState.list = '';
+      iv.fn();
+      await wait(20);
+      assert.strictEqual(requests, 0);
+
+      h.configState.list = 'l1';
+      iv.fn();
+      await wait(30);
+      assert.strictEqual(requests, 3);
+      h.cleanup();
+    } finally {
+      Date.now = origDateNow;
+    }
+  }
+
+  // 7. Disposal aborts active requests and clears interval + debounce timers with no unhandled rejections
+  {
+    let activeSignal = null;
+    let requestsAfterDispose = 0;
+    let isDisposed = false;
+
+    const h = createHarness({
+      fetchImpl: (url, opts) => {
+        if (isDisposed) requestsAfterDispose++;
+        activeSignal = opts.signal;
+        return new Promise((_resolve, reject) => {
+          opts.signal.addEventListener('abort', () => {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          }, { once: true });
+        });
+      },
+    });
+    await wait(15);
+    assert.ok(activeSignal && !activeSignal.aborted);
+
+    // Also schedule a debounced config refresh
+    h.fireConfig(['knotdo.titlePrefix']);
+
+    // Dispose everything
+    isDisposed = true;
+    h.cleanup();
+
+    assert.strictEqual(activeSignal.aborted, true);
+    assert.strictEqual(h.intervals[0].cleared, true);
+    await wait(220);
+    assert.strictEqual(requestsAfterDispose, 0);
+  }
+
+  process.removeListener('unhandledRejection', onUnhandled);
+  assert.strictEqual(unhandled.length, 0, `unexpected unhandled rejections: ${unhandled.join(', ')}`);
+  console.log('ok');
+}
+
+runExtensionTests().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+

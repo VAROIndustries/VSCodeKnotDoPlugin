@@ -2,24 +2,54 @@ const vscode = require('vscode');
 const T = require('./tasks');
 
 const REFRESH_MS = 5 * 60 * 1000;
+const API_TIMEOUT_MS = 15 * 1000;
+const DEBOUNCE_MS = 150;
+const FOCUS_COOLDOWN_MS = 30 * 1000;
+const REFRESH_CONFIG_KEYS = ['knotdo.list', 'knotdo.titlePrefix', 'knotdo.apiUrl', 'knotdo.showCompleted'];
 const cfg = () => vscode.workspace.getConfiguration('knotdo');
 const prefix = () => cfg().get('titlePrefix');
 const base = () => cfg().get('apiUrl').replace(/\/+$/, '');
 
 let ctx, view, list, rows = [];
+let activeController = null, refreshGen = 0, debounceTimer = null, lastRefreshAt = 0, disposed = false, windowFocused = true;
 const changed = new vscode.EventEmitter();
 
-async function api(method, route, body) {
+function abortError() {
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+async function api(method, route, body, signal) {
+  if (signal?.aborted) throw abortError();
   const key = await ctx.secrets.get('knotdo.apiKey');
+  if (signal?.aborted) throw abortError();
   if (!key) throw new Error('No API key set');
-  const res = await fetch(`${base()}/api/v1${route}`, {
-    method,
-    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-    body: body && JSON.stringify(body),
-  });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
-  return json;
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, API_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${base()}/api/v1${route}`, {
+      method,
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: body && JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+    return json;
+  } catch (e) {
+    if (timedOut && !signal?.aborted) throw new Error('Request timed out');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
 }
 
 const setCtx = (k, v) => vscode.commands.executeCommand('setContext', `knotdo.${k}`, v);
@@ -36,27 +66,67 @@ function notVisible(what) {
   ).then((p) => (p === 'Open KnotDo Settings' ? vscode.env.openExternal(vscode.Uri.parse(`${base()}/settings`)) : p && linkList()));
 }
 
+const isLinked = () => Boolean(cfg().get('list'));
+const isStale = () => Date.now() - lastRefreshAt >= FOCUS_COOLDOWN_MS;
+const isFocused = () => (vscode.window.state ? vscode.window.state.focused : windowFocused);
+
+function shouldRefreshForConfig(e) {
+  if (!e.affectsConfiguration('knotdo')) return false;
+  if (REFRESH_CONFIG_KEYS.some((k) => e.affectsConfiguration(k))) return true;
+  return !e.affectsConfiguration('knotdo.listName');
+}
+
+function scheduleRefresh() {
+  if (disposed) return;
+  if (debounceTimer) clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(() => {
+    debounceTimer = null;
+    if (!disposed) refresh();
+  }, DEBOUNCE_MS);
+}
+
 async function refresh() {
+  if (disposed) return;
+  if (debounceTimer) {
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
+  }
+  if (activeController) activeController.abort();
+  const ctrl = new AbortController();
+  activeController = ctrl;
+  const gen = ++refreshGen;
+  const { signal } = ctrl;
+  const isStaleGen = () => disposed || signal.aborted || gen !== refreshGen;
   try {
     const hasKey = !!(await ctx.secrets.get('knotdo.apiKey'));
+    if (isStaleGen()) return;
     await setCtx('hasKey', hasKey);
+    if (isStaleGen()) return;
     const ref = cfg().get('list');
-    list = hasKey && ref ? T.findList((await api('GET', '/lists')).lists, ref) : undefined;
+    const nextList = hasKey && ref ? T.findList((await api('GET', '/lists', undefined, signal)).lists, ref) : undefined;
+    if (isStaleGen()) return;
+    list = nextList;
     if (hasKey && ref && !list) notVisible(`the list "${cfg().get('listName') || ref}"`);
     await setCtx('linked', !!list);
+    if (isStaleGen()) return;
     // Fetch per status: done tasks pile up and would crowd open ones out of the 500-row cap.
     // ponytail: done view shows an arbitrary 500 when a list has more; the API has no paging or sort.
     const statuses = ['todo', 'in_progress', ...(cfg().get('showCompleted') ? ['done'] : [])];
-    rows = list ? (await Promise.all(statuses.map((s) => api('GET', `/tasks?listId=${encodeURIComponent(list.id)}&status=${s}&limit=500`)))).flatMap((r) => r.tasks) : [];
-    const mine = new Set(rows.filter((t) => T.hasPrefix(t, prefix())).map((t) => t.id));
-    rows = rows.filter((t) => mine.has(t.id) || mine.has(t.parentId)); // subtasks follow their parent
+    const fetched = list ? (await Promise.all(statuses.map((s) => api('GET', `/tasks?listId=${encodeURIComponent(list.id)}&status=${s}&limit=500`, undefined, signal)))).flatMap((r) => r.tasks) : [];
+    if (isStaleGen()) return;
+    const mine = new Set(fetched.filter((t) => T.hasPrefix(t, prefix())).map((t) => t.id));
+    rows = fetched.filter((t) => mine.has(t.id) || mine.has(t.parentId)); // subtasks follow their parent
     view.description = [list?.name, prefix()].filter(Boolean).join(' · ');
     const n = T.openCount(rows), late = rows.filter((t) => T.isOverdue(t)).length;
     view.badge = n ? { value: n, tooltip: `${n} open${late ? `, ${late} overdue` : ''}` } : undefined;
+    lastRefreshAt = Date.now();
   } catch (e) {
+    if (isStaleGen() || e?.name === 'AbortError') return;
     view.description = `⚠ ${e.message}`;
+  } finally {
+    if (activeController === ctrl) activeController = null;
   }
-  changed.fire();
+  if (!isStaleGen()) changed.fire();
 }
 
 // Run a mutation then refresh; errors surface as a toast.
@@ -168,21 +238,47 @@ const del = mutate(async (t) => {
 
 function activate(context) {
   ctx = context;
+  list = undefined;
+  rows = [];
+  warned = undefined;
+  disposed = false;
+  lastRefreshAt = 0;
+  windowFocused = vscode.window.state ? vscode.window.state.focused : true;
+  if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+  if (activeController) { activeController.abort(); activeController = null; }
+
   view = vscode.window.createTreeView('knotdo.tasks', { treeDataProvider: provider });
-  const timer = setInterval(refresh, REFRESH_MS);
+  const timer = setInterval(() => {
+    if (!disposed && !activeController && isLinked() && isFocused() && Boolean(view?.visible)) refresh();
+  }, REFRESH_MS);
   const cmd = (id, fn) => vscode.commands.registerCommand(`knotdo.${id}`, fn);
   ctx.subscriptions.push(
     view,
-    { dispose: () => clearInterval(timer) },
+    {
+      dispose: () => {
+        disposed = true;
+        clearInterval(timer);
+        if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+        if (activeController) { activeController.abort(); activeController = null; }
+      },
+    },
     view.onDidChangeCheckboxState(mutate(async (e) => {
       for (const [t, s] of e.items) await patch(t, { status: s === vscode.TreeItemCheckboxState.Checked ? 'done' : 'todo' });
     })),
-    vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('knotdo') && refresh()),
-    vscode.window.onDidChangeWindowState((s) => s.focused && refresh()),
-    ctx.secrets.onDidChange(refresh),
+    view.onDidChangeVisibility((e) => {
+      if (e.visible && isLinked() && isStale() && !activeController) refresh();
+    }),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (shouldRefreshForConfig(e)) scheduleRefresh();
+    }),
+    vscode.window.onDidChangeWindowState((s) => {
+      windowFocused = s.focused;
+      if (s.focused && isLinked() && Boolean(view?.visible) && isStale() && !activeController) refresh();
+    }),
+    ctx.secrets.onDidChange(() => scheduleRefresh()),
     cmd('setApiKey', setApiKey),
     cmd('linkList', linkList),
-    cmd('refresh', refresh),
+    cmd('refresh', () => refresh()),
     cmd('add', add),
     cmd('addFromSelection', addFromSelection),
     cmd('toggleCompleted', () => cfg().update('showCompleted', !cfg().get('showCompleted'), vscode.ConfigurationTarget.Global)),
