@@ -1,4 +1,5 @@
 // Pure helpers (no vscode import) so test.js can run them under plain node.
+const path = require('path');
 const PRIORITIES = ['none', 'low', 'medium', 'high', 'urgent'];
 // Tree descriptions render text literally (no $(codicon) support), so priority is a plain word; low/medium stay silent.
 const PRIORITY_TAG = { urgent: 'urgent', high: 'high' };
@@ -75,4 +76,19 @@ function fromSelection(text, relPath, line) {
 // Escape Markdown syntax tokens so untrusted task text renders literally inside MarkdownString.
 const escapeMarkdown = (text) => String(text ?? '').replace(/[\\`*_{}[\]()#+\-.!~|<>]/g, '\\$&');
 
-module.exports = { PRIORITIES, hasPrefix, stripPrefix, addPrefix, findList, parseDue, dueLabel, isOverdue, tree, describe, openCount, fromSelection, escapeMarkdown };
+// Parse a leading "relative/path.ext:12" note into a validated workspace-relative path and 0-based line.
+function parseCodeLocation(notes) {
+  if (typeof notes !== 'string') return undefined;
+  const m = /^([\w./-]+\.\w+):(\d+)\b/.exec(notes);
+  if (!m) return undefined;
+  const rawPath = m[1];
+  if (rawPath.startsWith('/') || rawPath.includes('\\') || rawPath.includes(':')) return undefined;
+  if (rawPath.split('/').includes('..')) return undefined;
+  const relPath = path.posix.normalize(rawPath);
+  if (!relPath || relPath === '.' || relPath === '..' || relPath.startsWith('../') || path.posix.isAbsolute(relPath)) return undefined;
+  const lineNum = Number(m[2]);
+  if (!Number.isSafeInteger(lineNum) || lineNum < 1) return undefined;
+  return { relPath, line: lineNum - 1 };
+}
+
+module.exports = { PRIORITIES, hasPrefix, stripPrefix, addPrefix, findList, parseDue, dueLabel, isOverdue, tree, describe, openCount, fromSelection, escapeMarkdown, parseCodeLocation };

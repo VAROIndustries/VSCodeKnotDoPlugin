@@ -89,5 +89,27 @@ assert.strictEqual(T.escapeMarkdown(''), '');
 assert.strictEqual(T.escapeMarkdown(null), '');
 assert.strictEqual(T.escapeMarkdown(undefined), '');
 assert.strictEqual(T.escapeMarkdown(42), '42');
+// code location parsing and workspace-relative validation
+assert.deepStrictEqual(T.parseCodeLocation(T.fromSelection('  // TODO: fix\n', 'src/a.js', 12).notes), { relPath: 'src/a.js', line: 11 });
+assert.deepStrictEqual(T.parseCodeLocation('src/app.js:12'), { relPath: 'src/app.js', line: 11 });
+assert.deepStrictEqual(T.parseCodeLocation('a.b/file.ts:4'), { relPath: 'a.b/file.ts', line: 3 });
+assert.deepStrictEqual(T.parseCodeLocation('foo.test.js:10'), { relPath: 'foo.test.js', line: 9 });
+assert.deepStrictEqual(T.parseCodeLocation('.eslintrc.json:1'), { relPath: '.eslintrc.json', line: 0 });
+assert.deepStrictEqual(T.parseCodeLocation('./src/app.js:1'), { relPath: 'src/app.js', line: 0 });
+assert.strictEqual(T.parseCodeLocation('../canary.txt:1'), undefined);
+assert.strictEqual(T.parseCodeLocation('../../canary.txt:1'), undefined);
+assert.strictEqual(T.parseCodeLocation('a/../../b.txt:1'), undefined);
+assert.strictEqual(T.parseCodeLocation('a/../b.txt:1'), undefined);
+assert.strictEqual(T.parseCodeLocation('/etc/passwd.txt:1'), undefined);
+assert.strictEqual(T.parseCodeLocation('//server/share/a.txt:1'), undefined);
+assert.strictEqual(T.parseCodeLocation('C:\\secret\\file.txt:1'), undefined);
+assert.strictEqual(T.parseCodeLocation('C:/secret/file.txt:1'), undefined);
+assert.strictEqual(T.parseCodeLocation('foo\\bar.js:1'), undefined);
+assert.strictEqual(T.parseCodeLocation('src/app.js:0'), undefined);
+assert.strictEqual(T.parseCodeLocation('src/app.js:00'), undefined);
+assert.strictEqual(T.parseCodeLocation('src/app.js:-1'), undefined);
+assert.strictEqual(T.parseCodeLocation(''), undefined);
+assert.strictEqual(T.parseCodeLocation(null), undefined);
+assert.strictEqual(T.parseCodeLocation(undefined), undefined);
 
 console.log('ok');
