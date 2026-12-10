@@ -4,7 +4,7 @@ const T = require('./tasks');
 const REFRESH_MS = 5 * 60 * 1000;
 const cfg = () => vscode.workspace.getConfiguration('knotdo');
 const prefix = () => cfg().get('titlePrefix');
-const base = () => cfg().get('apiUrl').replace(/\/+$/, '');
+const base = () => T.parseApiUrl(cfg().get('apiUrl'));
 
 let ctx, view, list, rows = [];
 const changed = new vscode.EventEmitter();
@@ -12,11 +12,21 @@ const changed = new vscode.EventEmitter();
 async function api(method, route, body) {
   const key = await ctx.secrets.get('knotdo.apiKey');
   if (!key) throw new Error('No API key set');
-  const res = await fetch(`${base()}/api/v1${route}`, {
-    method,
-    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-    body: body && JSON.stringify(body),
-  });
+  const url = `${base()}/api/v1${route}`;
+  let res;
+  try {
+    res = await fetch(url, {
+      method,
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: body && JSON.stringify(body),
+      redirect: 'error',
+    });
+  } catch (e) {
+    if (e?.cause?.message && /redirect/i.test(e.cause.message)) {
+      throw new Error('Unexpected HTTP redirect from KnotDo API');
+    }
+    throw e;
+  }
   const json = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
   return json;
@@ -33,7 +43,17 @@ function notVisible(what) {
   vscode.window.showWarningMessage(
     `KnotDo: ${what} isn't visible to your API key. In KnotDo → Workspace Settings → API Keys → "API-accessible lists", tick it (or untick every list to expose them all), then Refresh.`,
     'Open KnotDo Settings', 'Link a Different List',
-  ).then((p) => (p === 'Open KnotDo Settings' ? vscode.env.openExternal(vscode.Uri.parse(`${base()}/settings`)) : p && linkList()));
+  ).then((p) => {
+    if (p === 'Open KnotDo Settings') {
+      try {
+        vscode.env.openExternal(vscode.Uri.parse(`${base()}/settings`));
+      } catch (e) {
+        fail(e);
+      }
+    } else if (p) {
+      linkList();
+    }
+  });
 }
 
 async function refresh() {

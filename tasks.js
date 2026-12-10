@@ -72,4 +72,31 @@ function fromSelection(text, relPath, line) {
   return { title, notes: `${relPath}:${line}${text.includes('\n') ? `\n\n${text.trim()}` : ''}` };
 }
 
-module.exports = { PRIORITIES, hasPrefix, stripPrefix, addPrefix, findList, parseDue, dueLabel, isOverdue, tree, describe, openCount, fromSelection };
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+// Validate knotdo.apiUrl: require https:// (or http:// on loopback only), reject credentials and query/hash.
+function parseApiUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error('Invalid knotdo.apiUrl: must be an https:// URL');
+  }
+  let u;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    throw new Error('Invalid knotdo.apiUrl: malformed URL');
+  }
+  if (u.username || u.password) {
+    throw new Error('Invalid knotdo.apiUrl: embedded credentials are not allowed');
+  }
+  if (u.search || u.hash) {
+    throw new Error('Invalid knotdo.apiUrl: query strings and fragments are not allowed');
+  }
+  const isHttps = u.protocol === 'https:';
+  const isLoopbackHttp = u.protocol === 'http:' && LOOPBACK_HOSTS.has(u.hostname);
+  if (!isHttps && !isLoopbackHttp) {
+    throw new Error('Invalid knotdo.apiUrl: must use https:// (http:// is only allowed for localhost, 127.0.0.1, or [::1])');
+  }
+  return u.origin + u.pathname.replace(/\/+$/, '');
+}
+
+module.exports = { PRIORITIES, hasPrefix, stripPrefix, addPrefix, findList, parseDue, dueLabel, isOverdue, tree, describe, openCount, fromSelection, parseApiUrl };
